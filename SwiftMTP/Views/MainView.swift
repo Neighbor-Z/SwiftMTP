@@ -578,84 +578,82 @@ struct MainView: View {
             name: NSNotification.Name("SwiftMTPToggleQuickLook"), object: nil)
     }
 
+    @ViewBuilder
     private var contentView: some View {
         if #available(macOS 13.0, *) {
-            return AnyView(
-                NavigationSplitView {
-                    SidebarView(
-                        manager: manager,
-                        selectedStorage: selectedStorageBinding,
-                        selectedFavoriteID: $selectedFavoriteID,
-                        favoritesManager: favoritesManager,
-                        onFavoriteSelected: { item in
-                            handleFavoriteTap(item)
-                        },
-                        onOpenDeviceSession: openDeviceSession
-                    )
-                    .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
-                } detail: {
-                    GeometryReader { geometry in
-                        fileBrowserView(safeAreaInsets: geometry.safeAreaInsets)
-                            .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search")) {
-                                Button {
-                                    isShowingAISearch = true
-                                } label: {
-                                    Label("Search with AI", systemImage: "sparkles")
-                                }
-                                .disabled(aiNLSearch.isProcessing)
+            PersistentNavigationSplitView(window: registeredWindow) {
+                SidebarView(
+                    manager: manager,
+                    selectedStorage: selectedStorageBinding,
+                    selectedFavoriteID: $selectedFavoriteID,
+                    favoritesManager: favoritesManager,
+                    onFavoriteSelected: { item in
+                        handleFavoriteTap(item)
+                    },
+                    onOpenDeviceSession: openDeviceSession
+                )
+                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
+            } detail: {
+                GeometryReader { geometry in
+                    fileBrowserView(safeAreaInsets: geometry.safeAreaInsets)
+                        .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search")) {
+                            Button {
+                                isShowingAISearch = true
+                            } label: {
+                                Label("Search with AI", systemImage: "sparkles")
                             }
-                            .safeAreaInset(edge: .top, spacing: 0) {
-                                if manager.connectionState.isConnected {
-                                    pathBar(safeAreaInsets: geometry.safeAreaInsets)
-                                        .padding(.top, geometry.safeAreaInsets.top)
-                                }
+                            .disabled(aiNLSearch.isProcessing)
+                        }
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            if manager.connectionState.isConnected {
+                                pathBar(safeAreaInsets: geometry.safeAreaInsets)
+                                    .padding(.top, geometry.safeAreaInsets.top)
                             }
-                            .safeAreaInset(edge: .bottom, spacing: 0) {
-                                statusBar(safeAreaInsets: geometry.safeAreaInsets)
-                            }
-                            .ignoresSafeArea(.all)
-                    }
+                        }
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            statusBar(safeAreaInsets: geometry.safeAreaInsets)
+                        }
+                        .ignoresSafeArea(.all)
                 }
-            )
+            }
         } else {
-            return AnyView(
-                NavigationView {
-                    SidebarView(
-                        manager: manager,
-                        selectedStorage: selectedStorageBinding,
-                        selectedFavoriteID: $selectedFavoriteID,
-                        favoritesManager: favoritesManager,
-                        onFavoriteSelected: { item in
-                            handleFavoriteTap(item)
-                        },
-                        onOpenDeviceSession: openDeviceSession
-                    )
-                    .frame(minWidth: 200, idealWidth: 230, maxWidth: 280)
+            NavigationView {
+                SidebarView(
+                    manager: manager,
+                    selectedStorage: selectedStorageBinding,
+                    selectedFavoriteID: $selectedFavoriteID,
+                    favoritesManager: favoritesManager,
+                    onFavoriteSelected: { item in
+                        handleFavoriteTap(item)
+                    },
+                    onOpenDeviceSession: openDeviceSession
+                )
+                .frame(minWidth: 200, idealWidth: 230, maxWidth: 280)
 
-                    GeometryReader { geometry in
-                        fileBrowserView(safeAreaInsets: geometry.safeAreaInsets)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search")) {
-                                Button {
-                                    isShowingAISearch = true
-                                } label: {
-                                    Label("Search with AI", systemImage: "sparkles")
-                                }
-                                .disabled(aiNLSearch.isProcessing)
+                GeometryReader { geometry in
+                    fileBrowserView(safeAreaInsets: geometry.safeAreaInsets)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .searchable(text: $searchQuery, placement: .toolbar, prompt: Text("Search")) {
+                            Button {
+                                isShowingAISearch = true
+                            } label: {
+                                Label("Search with AI", systemImage: "sparkles")
                             }
-                            .safeAreaInset(edge: .top, spacing: 0) {
-                                if manager.connectionState.isConnected {
-                                    pathBar(safeAreaInsets: geometry.safeAreaInsets)
-                                        .padding(.top, geometry.safeAreaInsets.top)
-                                }
+                            .disabled(aiNLSearch.isProcessing)
+                        }
+                        .safeAreaInset(edge: .top, spacing: 0) {
+                            if manager.connectionState.isConnected {
+                                pathBar(safeAreaInsets: geometry.safeAreaInsets)
+                                    .padding(.top, geometry.safeAreaInsets.top)
                             }
-                            .safeAreaInset(edge: .bottom, spacing: 0) {
-                                statusBar(safeAreaInsets: geometry.safeAreaInsets)
-                            }
-                            .ignoresSafeArea(.all)
-                    }
+                        }
+                        .safeAreaInset(edge: .bottom, spacing: 0) {
+                            statusBar(safeAreaInsets: geometry.safeAreaInsets)
+                        }
+                        .ignoresSafeArea(.all)
                 }
-            )
+            }
+            .background(LegacySidebarStateBridge())
         }
     }
     
@@ -1149,6 +1147,161 @@ struct MainView: View {
         case .error:
             // Error is already displayed via aiNLSearch.errorMessage
             break
+        }
+    }
+}
+
+private enum SidebarVisibilityStore {
+    static let userDefaultsKey = "isSidebarCollapsed"
+
+    private static var cachedIsCollapsed: Bool = UserDefaults.standard.bool(forKey: userDefaultsKey)
+
+    static var isCollapsed: Bool {
+        get { cachedIsCollapsed }
+        set {
+            guard cachedIsCollapsed != newValue else { return }
+            cachedIsCollapsed = newValue
+            UserDefaults.standard.set(newValue, forKey: userDefaultsKey)
+        }
+    }
+}
+
+@available(macOS 13.0, *)
+private struct PersistentNavigationSplitView<Sidebar: View, Detail: View>: View {
+    @State private var columnVisibility: NavigationSplitViewVisibility
+    @State private var isReadyToPersist = false
+    let window: NSWindow?
+    let sidebar: () -> Sidebar
+    let detail: () -> Detail
+
+    init(
+        window: NSWindow?,
+        @ViewBuilder sidebar: @escaping () -> Sidebar,
+        @ViewBuilder detail: @escaping () -> Detail
+    ) {
+        let isCollapsed = SidebarVisibilityStore.isCollapsed
+        _columnVisibility = State(initialValue: isCollapsed ? .detailOnly : .all)
+        self.window = window
+        self.sidebar = sidebar
+        self.detail = detail
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar()
+        } detail: {
+            detail()
+        }
+        .onAppear {
+            // Defer persistence by one run-loop turn so transient initial layout
+            // passes (before the window settles to its final size) cannot overwrite
+            // the stored preference.
+            DispatchQueue.main.async {
+                isReadyToPersist = true
+            }
+        }
+        .onChange(of: columnVisibility) { newValue in
+            guard isReadyToPersist else { return }
+            SidebarVisibilityStore.isCollapsed = (newValue == .detailOnly)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            guard isReadyToPersist,
+                  let closingWindow = notification.object as? NSWindow,
+                  let window,
+                  closingWindow === window,
+                  NSApp.mainWindow === window
+            else { return }
+            SidebarVisibilityStore.isCollapsed = (columnVisibility == .detailOnly)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            guard isReadyToPersist else { return }
+            if window == nil || NSApp.mainWindow == nil || NSApp.mainWindow === window {
+                SidebarVisibilityStore.isCollapsed = (columnVisibility == .detailOnly)
+            }
+        }
+    }
+}
+
+private struct LegacySidebarStateBridge: NSViewRepresentable {
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(from: view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(from: nsView)
+        }
+    }
+
+    final class Coordinator {
+        private weak var observedSplitViewController: NSSplitViewController?
+        private var collapseObservation: NSKeyValueObservation?
+        private var terminateObserver: NSObjectProtocol?
+        private var isApplyingInitialState = false
+
+        deinit {
+            collapseObservation?.invalidate()
+            if let terminateObserver {
+                NotificationCenter.default.removeObserver(terminateObserver)
+            }
+        }
+
+        func attachIfNeeded(from view: NSView) {
+            guard let window = view.window,
+                  let splitView = Self.findSplitView(in: window.contentView),
+                  let controller = splitView.delegate as? NSSplitViewController,
+                  let sidebarItem = controller.splitViewItems.first
+            else { return }
+
+            guard observedSplitViewController !== controller else { return }
+            observedSplitViewController = controller
+            collapseObservation?.invalidate()
+
+            isApplyingInitialState = true
+            let shouldCollapse = SidebarVisibilityStore.isCollapsed
+            if sidebarItem.isCollapsed != shouldCollapse {
+                sidebarItem.isCollapsed = shouldCollapse
+            }
+            isApplyingInitialState = false
+
+            collapseObservation = sidebarItem.observe(\.isCollapsed, options: [.new]) { [weak self] _, change in
+                guard let self, !self.isApplyingInitialState, let isCollapsed = change.newValue else { return }
+                SidebarVisibilityStore.isCollapsed = isCollapsed
+            }
+
+            if terminateObserver == nil {
+                terminateObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.willTerminateNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self,
+                          let controller = self.observedSplitViewController,
+                          let sidebarItem = controller.splitViewItems.first
+                    else { return }
+                    let controllerWindow = controller.view.window
+                    if controllerWindow == nil || NSApp.mainWindow == nil || NSApp.mainWindow === controllerWindow {
+                        SidebarVisibilityStore.isCollapsed = sidebarItem.isCollapsed
+                    }
+                }
+            }
+        }
+
+        private static func findSplitView(in view: NSView?) -> NSSplitView? {
+            guard let view else { return nil }
+            if let splitView = view as? NSSplitView { return splitView }
+            for subview in view.subviews {
+                if let found = findSplitView(in: subview) { return found }
+            }
+            return nil
         }
     }
 }
