@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		13524AFE2FE961DD000951A0 /* MultiDeviceCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13524AFD2FE961DD000951A0 /* MultiDeviceCoordinator.swift */; };
+		13948CE33024D55E00833E2F /* AppKitWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13948CE23024D55E00833E2F /* AppKitWindowManager.swift */; };
 		1A2B3C4D5E6F7A8000000001 /* SwiftMTP/SwiftMTPApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D5E6F7A8000000101 /* SwiftMTP/SwiftMTPApp.swift */; };
 		1A2B3C4D5E6F7A8000000011 /* lib/libusb.dylib in CopyFiles */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D5E6F7A8000000111 /* lib/libusb.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		1A2B3C4D5E6F7A8000000012 /* Localizable.xcstrings in Sources */ = {isa = PBXBuildFile; fileRef = 1A2B3C4D5E6F7A8000000130 /* Localizable.xcstrings */; };
@@ -98,6 +100,8 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		13524AFD2FE961DD000951A0 /* MultiDeviceCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MultiDeviceCoordinator.swift; path = SwiftMTP/Services/MultiDeviceCoordinator.swift; sourceTree = "<group>"; };
+		13948CE23024D55E00833E2F /* AppKitWindowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppKitWindowManager.swift; path = SwiftMTP/Services/AppKitWindowManager.swift; sourceTree = "<group>"; };
 		1A2B3C4D5E6F7A8000000101 /* SwiftMTP/SwiftMTPApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftMTP/SwiftMTPApp.swift; sourceTree = "<group>"; };
 		1A2B3C4D5E6F7A8000000111 /* lib/libusb.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; path = lib/libusb.dylib; sourceTree = "<group>"; };
 		1A2B3C4D5E6F7A8000000120 /* SwiftMTP-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "SwiftMTP-Bridging-Header.h"; sourceTree = "<group>"; };
@@ -245,6 +249,8 @@
 		1A2B3C4D5E6F7A8000000330 /* Services */ = {
 			isa = PBXGroup;
 			children = (
+				13948CE23024D55E00833E2F /* AppKitWindowManager.swift */,
+				13524AFD2FE961DD000951A0 /* MultiDeviceCoordinator.swift */,
 				C7C839F52FADC6F700A40C35 /* AINLSearch.swift */,
 				C75229242FACFB330044B6AB /* AIManager.swift */,
 				C705622D2F875E6E0055C8BE /* FavoritesManager.swift */,
@@ -447,6 +453,7 @@
 				C7FB2E5E2F7A6F6C0036FE3B /* TransferStatistics.swift in Sources */,
 				C72F6C242F87DFF10015604B /* QuickLookOverlayView.swift in Sources */,
 				C7887B922FD52B81005B5BDD /* GomtpShim.c in Sources */,
+				13524AFE2FE961DD000951A0 /* MultiDeviceCoordinator.swift in Sources */,
 				C7516A7A2F800928006B1603 /* SidebarView.swift in Sources */,
 				C7516A7B2F800928006B1603 /* ToolbarViews.swift in Sources */,
 				C7516A722F8008D9006B1603 /* MTPManager.swift in Sources */,
@@ -463,6 +470,7 @@
 				C705622C2F875E5F0055C8BE /* FavoriteItem.swift in Sources */,
 				C7516A6F2F8008A5006B1603 /* MTPDevice.swift in Sources */,
 				C7C4AFF32F83B37E0047364C /* MTPDeviceInfo.swift in Sources */,
+				13948CE33024D55E00833E2F /* AppKitWindowManager.swift in Sources */,
 				C725E65B2F7CCDD0007937AB /* ErrorStringLocalizer.swift in Sources */,
 				C7890A033056EE3B00776FD3 /* ShareDestinationPickerView.swift in Sources */,
 				C7B754552F8A219B0075406B /* SettingsView.swift in Sources */,
@@ -514,7 +522,7 @@
 				CODE_SIGN_ENTITLEMENTS = SwiftMTP/SwiftMTP.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 25;
+				CURRENT_PROJECT_VERSION = 21;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_ASSET_PATHS = "";
@@ -535,7 +543,7 @@
 					"$(PROJECT_DIR)/lib",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
-				MARKETING_VERSION = 1.3.2;
+				MARKETING_VERSION = 1.4.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(SRCROOT)/lib/gomtp.dylib",
@@ -563,7 +571,7 @@
 				CODE_SIGN_ENTITLEMENTS = SwiftMTP/SwiftMTP.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 25;
+				CURRENT_PROJECT_VERSION = 21;
 				DEAD_CODE_STRIPPING = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_ASSET_PATHS = "";
@@ -584,7 +592,7 @@
 					"$(PROJECT_DIR)/lib",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 12.0;
-				MARKETING_VERSION = 1.3.2;
+				MARKETING_VERSION = 1.4.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(SRCROOT)/lib/gomtp.dylib",
@@ -812,7 +820,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 20;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -873,7 +881,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 22;
+				CURRENT_PROJECT_VERSION = 20;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = YES;

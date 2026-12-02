@@ -16,7 +16,6 @@ final class MTPManager: ObservableObject {
     @Published var transferStats: TransferStatistics? = nil
     @Published var silentTransferStats: TransferStatistics? = nil
     @Published var errorMessage: String? = nil
-    @Published var availableDevices: [MTPDeviceInfo] = []
     @Published private(set) var isTransferActive: Bool = false
     @Published var isShowingNameConflictAlert: Bool = false
     @Published private(set) var pendingDownloadConfirmation: TransferResult?
@@ -26,30 +25,35 @@ final class MTPManager: ObservableObject {
     @Published var directoryWarning: String?
     @Published var lastDirectoryJson: String = ""
     
-    // NEW: Pass "" to let Go connect to the first available device, or specific ID for exact matches.
-    var deviceId: String = ""
-
-    var canChangeDeviceTimeZone: Bool {
-        if case .none = operation {
-            return !isTransferActive && !isProcessingPromiseBatch
-        }
-        return false
-    }
-
-    func deviceTimeZoneIdentifier(for id: String) -> String {
-        UserDefaults.standard.string(forKey: "deviceTimeZone.\(id)") ?? ""
-    }
-
-    func setDeviceTimeZone(_ identifier: String, for id: String) {
-        guard canChangeDeviceTimeZone,
-              identifier.isEmpty || TimeZone(identifier: identifier) != nil else { return }
-        UserDefaults.standard.set(identifier, forKey: "deviceTimeZone.\(id)")
-        if id == deviceId, connectionState.isConnected {
-            // Reinitialize under the backend's device lock and refresh all dates.
-            reconnectAndRestore(to: currentPath)
-        }
+    /// The deviceId this manager is scoped to. Set once at init, never changes.
+    let deviceId: String
+    
+    /// Display name derived from cached device info after initialization.
+    var deviceDisplayName: String {
+        cachedDeviceInfo?.name ?? deviceId
     }
     
+    var isTransferBusy: Bool { hasTransferOperation }
+    var connectionRevision: Int { connectionGeneration }
+    var isConnectionBusy: Bool { operation == .initializing || operation == .fetchingStorages || operation == .disposing }
+    /// Invoked when an active MTP operation discovers that the device disconnected unexpectedly.
+    var onUnexpectedDisconnect: ((String) -> Void)?
+    private var canStartOperation: Bool { connectionState.isConnected && (operation == .none || operation == .walking) }
+    private enum RequestChannel { case operation, capacity, cancel }
+    private var requestIDs: [RequestChannel: String] = [:]
+    private var sessionID = UUID().uuidString
+    private var disconnectAfterConnect = false
+    private var cancellationRequested = false
+    private var pendingStorageID: String?
+
+    /// Resolve current storage metadata by ID; callers must not replace it with a stale snapshot.
+    func selectStorage(_ id: String) {
+        guard canStartOperation, let storage = connectionState.device?.storages.first(where: { $0.id == id }) else { return }
+        selectedStorage = storage
+        navigationStack = ["/"]
+        loadFiles(at: "/")
+    }
+
     var currentPath: String { navigationStack.last ?? "/" }
     var canGoBack: Bool { navigationStack.count > 1 }
     
@@ -98,10 +102,9 @@ final class MTPManager: ObservableObject {
     private var connectionGeneration = 0
     private var capacityRefreshContext: (deviceID: String, generation: Int)?
     private var capacityRefreshRequested = false
+    private var reconnectAfterDispose = false
     private var cachedDeviceInfo: (name: String, manufacturer: String)? = nil
-    private var pendingDeviceId: String? = nil
     private var pendingNavigationPath: String? = nil
-    private var deviceScanWorkItem: DispatchWorkItem?
     
     // MARK: – Promise Downloads (for multi-select drag-drop)
     private let promiseQueueLock = DispatchQueue(label: "app.swiftmtp.promise-queue", attributes: [])
@@ -109,71 +112,94 @@ final class MTPManager: ObservableObject {
     private var promiseBatchTimer: Timer?
     private var isProcessingPromiseBatch: Bool = false
     
-    // MARK: – USB Hotplug & Retry Logic
+    // MARK: – USB Monitor (kept for USB protocol detection only)
     private var usbMonitor: USBMonitor?
-    private var hotplugRetryCount: Int = 0
-    private var retryTimer: Timer?
-    private var shouldIgnoreUSBEvents: Bool = false
     
     
-    private enum CallbackRouter {
-        static weak var manager: MTPManager?
-        
-        // These callbacks do not capture any local context.
-        static let done: GomtpOnCbResult = { jsonPtr in
-            guard let jsonPtr else { return }
-            let jsonString = String(cString: jsonPtr)
-            DispatchQueue.main.async {
-                CallbackRouter.manager?.handleDone(jsonString: jsonString)
-            }
-        }
-        
-        // Separate callback for device list - completely independent of operation state.
-        static let deviceListDone: GomtpOnCbResult = { jsonPtr in
-            CallbackRouter.manager?.handleDeviceListDone(jsonPtr: jsonPtr)
-        }
-        
-        static let preprocess: GomtpOnCbResult = { jsonPtr in
-            CallbackRouter.manager?.handlePreprocess(jsonPtr: jsonPtr)
-        }
-        
-        static let progress: GomtpOnCbResult = { jsonPtr in
-            guard let jsonPtr else { return }
-            let jsonString = String(cString: jsonPtr)
-            DispatchQueue.main.async {
-                CallbackRouter.manager?.handleProgress(jsonString: jsonString)
-            }
-        }
-        
-        static let capacityDone: GomtpOnCbResult = { jsonPtr in
-            let jsonString = jsonPtr.map { String(cString: $0) }
-            DispatchQueue.main.async {
-                CallbackRouter.manager?.handleCapacityRefresh(jsonString)
-            }
-        }
-
-        static let cancelDone: GomtpOnCbResult = { jsonPtr in
-            CallbackRouter.manager?.handleCancelDone(jsonPtr: jsonPtr)
-        }
+    // MARK: – Registry-Based Callback Routing
+    /// Thread-safe registry: deviceId → weak manager reference.
+    /// Callbacks parse `deviceId` from Go JSON envelope and dispatch to the correct instance.
+    private static var managerRegistry: [String: WeakManagerRef] = [:]
+    private static let registryLock = NSLock()
+    
+    private struct WeakManagerRef {
+        weak var value: MTPManager?
     }
     
-    init() {
-        CallbackRouter.manager = self
-        
-        // Initialize and start USB monitor
-        self.usbMonitor = USBMonitor { [weak self] attached in
-            self?.handleUSBEvent(attached: attached)
+    private static func route(_ jsonPtr: UnsafeMutablePointer<CChar>?,
+                              channel: RequestChannel = .operation,
+                              to handler: @escaping (MTPManager, String) -> Void) {
+        guard let jsonPtr else { return }
+        let json = String(cString: jsonPtr)
+        guard let envelope = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let id = envelope["deviceId"] as? String,
+              let manager = manager(for: id),
+              let requestID = envelope["requestId"] as? String else { return }
+        DispatchQueue.main.async { [weak manager] in
+            guard let manager, Self.manager(for: id) === manager,
+                  manager.requestIDs[channel] == requestID else { return }
+            handler(manager, json)
         }
-        self.usbMonitor?.startMonitoring()
+    }
+
+    /// Look up the manager for a given deviceId.
+    private static func manager(for deviceId: String) -> MTPManager? {
+        registryLock.lock()
+        let ref = managerRegistry[deviceId]
+        registryLock.unlock()
+        return ref?.value
+    }
+    
+    private enum CallbackRouter {
+        static let done: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr) { $0.handleDone(jsonString: $1) }
+        }
+        // A late directory callback must not be interpreted as transfer completion.
+        static let walkDone: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr) { manager, json in
+                guard manager.operation == .walking else { return }
+                manager.handleDone(jsonString: json)
+            }
+        }
+        static let transferDone: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr) { manager, json in
+                guard manager.hasTransferOperation else { return }
+                manager.handleDone(jsonString: json)
+            }
+        }
+        static let preprocess: GomtpOnCbResult = { _ in }
+        static let ignore: GomtpOnCbResult = { _ in }
+        static let progress: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr) { $0.handleProgress(jsonString: $1) }
+        }
+        static let capacityDone: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr, channel: .capacity) { $0.handleCapacityRefresh($1) }
+        }
+        static let cancelDone: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr, channel: .cancel) { $0.handleCancelDone(jsonString: $1) }
+        }
+    }
+
+    init(deviceId: String) {
+        self.deviceId = deviceId
         
-        // Initial fetch
-        fetchAvailableDevices()
+        // Register in the global registry for callback routing
+        Self.registryLock.lock()
+        Self.managerRegistry[deviceId] = WeakManagerRef(value: self)
+        Self.registryLock.unlock()
+        
+        // USB monitor for protocol detection only (not hotplug)
+        self.usbMonitor = USBMonitor()
     }
     
     deinit {
-        // Clean up USB monitor and retry timer
-        retryTimer?.invalidate()
-        retryTimer = nil
+        // Unregister from callback routing
+        Self.registryLock.lock()
+        if Self.managerRegistry[deviceId]?.value == nil || Self.managerRegistry[deviceId]?.value === self {
+            Self.managerRegistry.removeValue(forKey: deviceId)
+        }
+        Self.registryLock.unlock()
+        
         usbMonitor?.stopMonitoring()
         usbMonitor = nil
     }
@@ -199,71 +225,23 @@ final class MTPManager: ObservableObject {
         }
     }
     
-    /// Independent handler for device list results. Does NOT interact with `operation`,
-    /// so it can safely execute while Walk/Upload/Download/etc. are in progress.
-    private func handleDeviceListDone(jsonPtr: UnsafeMutablePointer<CChar>?) {
-        guard let jsonPtr else { return }
-        let jsonString = String(cString: jsonPtr)
-        
-        if let errorString = parseEnvelopeErrorOnly(jsonString) {
-            print("MTPManager: Error fetching available devices: \(errorString)")
-            return
-        }
-        
-        guard let dataAny = parseEnvelopeData(jsonString) else { return }
-        let d = dataFromAny(dataAny)
-        guard let devices = try? JSONDecoder().decode([MTPDeviceInfo].self, from: d) else {
-            print("MTPManager: Failed to decode available devices payload")
-            DispatchQueue.main.async { [weak self] in
-                self?.availableDevices = []
-                self?.handleDeviceDisconnected()
-            }
-            return
-        }
-        
-        print("MTPManager: Found \(devices.count) devices")
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.availableDevices = devices
-            
-            // Check if the currently connected device disappeared from the list.
-            // This handles physical USB disconnection when no MTP operation is in flight.
-            let isCurrentlyConnected: Bool = {
-                if case .connected = self.connectionState { return true }
-                if case .connecting = self.connectionState { return true }
-                return false
-            }()
-            
-            if isCurrentlyConnected && !self.deviceId.isEmpty {
-                let stillPresent = devices.contains(where: { $0.id == self.deviceId })
-                if !stillPresent {
-                    print("MTPManager: Active device \(self.deviceId) no longer present — disconnecting")
-                    self.handleDeviceDisconnected()
-                    self.operation = .none
-                    
-                    // If there are remaining devices, auto-connect to the first one.
-                    if let nextDevice = devices.first {
-                        print("MTPManager: Auto-connecting to remaining device \(nextDevice.id)")
-                        self.switchDevice(to: nextDevice.id)
-                    }
-                    return
-                }
-            }
-            
-            // Auto-connect logic: if disconnected and devices available, connect to the first one.
-            if case .disconnected = self.connectionState, self.operation != .initializing, let first = devices.first {
-                print("MTPManager: Auto-connecting to \(first.id)")
-                self.switchDevice(to: first.id)
-            }
-        }
-    }
+    // handleDeviceListDone removed — now handled by MultiDeviceCoordinator.
     
     private func handleDone(jsonString: String) {
+        if disconnectAfterConnect && (operation == .initializing || operation == .fetchingStorages) {
+            let reconnect = reconnectAfterDispose
+            disconnectAfterConnect = false
+            operation = .none
+            disconnectDevice()
+            reconnectAfterDispose = reconnect
+            return
+        }
         if (operation == .downloading || operation == .silentDownloading),
            !downloadRetryConfirmed, downloadRequestJSON != nil,
            let result = try? JSONDecoder().decode(TransferResult.self, from: Data(jsonString.utf8)),
            result.requiresDownloadConfirmation {
             pendingDownloadConfirmation = result
+            if cancellationRequested { resolveDownloadPreflight(continueDownload: false); return }
             transferStats = nil
             silentTransferStats = nil
             transferProgress = nil
@@ -273,7 +251,7 @@ final class MTPManager: ObservableObject {
         switch operation {
         case .initializing:
             if let errorString = parseEnvelopeErrorOnly(jsonString) {
-                DispatchQueue.main.async {
+                do {
                     if ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
                         self.handleDeviceDisconnected()
                     } else {
@@ -294,27 +272,33 @@ final class MTPManager: ObservableObject {
             
             operation = .fetchingStorages
             let fetchStoragesInput: [String: Any] = ["deviceId": self.deviceId]
-            if let fetchJson = self.toJsonString(fetchStoragesInput) {
-                fetchJson.withCString { ptr in
-                    GomtpFetchStorages(ptr, CallbackRouter.done)
+            if let fetchJson = self.requestJSON(fetchStoragesInput) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    fetchJson.withCString { ptr in
+                        GomtpFetchStorages(ptr, CallbackRouter.done)
+                    }
                 }
             }
             
         case .fetchingStorages:
             if let errorString = parseEnvelopeErrorOnly(jsonString) {
-                DispatchQueue.main.async {
+                if ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
+                    self.handleDeviceDisconnected()
+                } else {
                     let localizedError = ErrorStringLocalizer.localize(errorString)
                     self.connectionState = .error(localizedError)
                     self.errorMessage = localizedError
+                    self.disposeStaleBackendSession()
                 }
                 operation = .none
                 return
             }
             
             guard let dataAny = parseEnvelopeData(jsonString) else {
-                DispatchQueue.main.async {
+                do {
                     let localizedError = String(localized: "Invalid storages payload")
                     self.connectionState = .error(localizedError)
+                    self.disposeStaleBackendSession()
                 }
                 operation = .none
                 return
@@ -322,10 +306,11 @@ final class MTPManager: ObservableObject {
             
             let storages = parseStorages(dataAny)
             guard let first = storages.first else {
-                DispatchQueue.main.async {
+                do {
                     let localizedError = String(localized: "No storages found")
                     self.connectionState = .error(localizedError)
                     self.errorMessage = localizedError
+                    self.disposeStaleBackendSession()
                 }
                 operation = .none
                 return
@@ -343,7 +328,7 @@ final class MTPManager: ObservableObject {
             let usbProtocol = self.mapUSBProtocol(from: detectedUSB.protocolName)
             
             let device = MTPDevice(
-                id: "device-1",
+                id: self.deviceId,
                 name: deviceName,
                 manufacturer: deviceManufacturer,
                 storages: storages,
@@ -351,21 +336,23 @@ final class MTPManager: ObservableObject {
                 usbSpeedMbps: detectedUSB.speedMbps,
                 maxSpeedBytesPerSecond: detectedUSB.maxSpeedBytesPerSecond
             )
-            DispatchQueue.main.async {
-                // Publish loading before readiness so observers wait for the
-                // automatic walk instead of consuming the previous file list.
+            operation = .none
+            do {
                 self.isLoading = true
                 self.connectionState = .connected(device)
-                self.selectedStorage = first
-                if let pendingPath = self.pendingNavigationPath {
+                let restored = self.pendingStorageID.flatMap { id in storages.first(where: { $0.id == id }) }
+                let canRestorePath = self.pendingStorageID == nil || restored != nil
+                self.selectedStorage = restored ?? first
+                self.pendingStorageID = nil
+                if let pendingPath = self.pendingNavigationPath, canRestorePath {
                     self.pendingNavigationPath = nil
                     self.navigateToPath(pendingPath)
                 } else {
+                    self.pendingNavigationPath = nil
                     self.navigationStack = ["/"]
                     self.loadFiles(at: "/")
                 }
             }
-            operation = .none // will be overwritten by loadFiles(_:).
             
         case .walking:
             // Check if this walk was superseded by a newer directory request.
@@ -379,7 +366,7 @@ final class MTPManager: ObservableObject {
             let warning = partial ? envelope?["error"] as? String : nil
 
             if !partial, let errorString = parseEnvelopeErrorOnly(jsonString) {
-                DispatchQueue.main.async {
+                do {
                     if ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
                         self.handleDeviceDisconnected()
                     } else {
@@ -393,12 +380,12 @@ final class MTPManager: ObservableObject {
                 return
             }
 
-            DispatchQueue.main.async {
+            do {
                 self.lastDirectoryJson = jsonString
             }
             
             guard let filesAny = parseEnvelopeData(jsonString) else {
-                DispatchQueue.main.async { self.isLoading = false }
+                do { self.isLoading = false }
                 operation = .none
                 return
             }
@@ -406,7 +393,7 @@ final class MTPManager: ObservableObject {
             let filesData = dataFromAny(filesAny)
             if filesData.isEmpty {
                 // e.g. empty directory listing: gomtp typically returns `data: []`.
-                DispatchQueue.main.async {
+                do {
                     self.files = []
                     self.isLoading = false
                 }
@@ -414,7 +401,7 @@ final class MTPManager: ObservableObject {
                 return
             }
             guard let decoded = try? JSONDecoder().decode([GomtpWalkFileInfo].self, from: filesData) else {
-                DispatchQueue.main.async { self.isLoading = false }
+                do { self.isLoading = false }
                 operation = .none
                 return
             }
@@ -432,7 +419,7 @@ final class MTPManager: ObservableObject {
                 )
             }
             
-            DispatchQueue.main.async {
+            do {
                 self.directoryWarning = warning
                 self.files = mappedFiles
                 self.isLoading = false
@@ -500,23 +487,21 @@ final class MTPManager: ObservableObject {
             }
 
         case .disposing:
-            DispatchQueue.main.async {
-                self.connectionState = .disconnected
-                self.files = []
-                self.navigationStack = []
-                self.selectedStorage = nil
-                self.isTransferActive = false
-                self.transferProgress = nil
-                self.transferStats = nil
-                self.errorMessage = nil
-                self.isLoading = false
-                self.cachedDeviceInfo = nil
-            }
+            connectionState = .disconnected
+            files = []
+            navigationStack = []
+            selectedStorage = nil
+            isTransferActive = false
+            transferProgress = nil
+            transferStats = nil
+            silentTransferStats = nil
+            errorMessage = nil
+            isLoading = false
+            cachedDeviceInfo = nil
             operation = .none
-            if let nextDeviceId = pendingDeviceId {
-                pendingDeviceId = nil
-                self.deviceId = nextDeviceId
-                self.connectDevice()
+            if reconnectAfterDispose {
+                reconnectAfterDispose = false
+                connectDevice()
             }
             
         case .none:
@@ -526,21 +511,22 @@ final class MTPManager: ObservableObject {
     
     // MARK: – Device Connection
     func connectDevice() {
-        guard !hasTransferOperation else { return }
+        if disconnectAfterConnect { reconnectAfterDispose = true; return }
+        if operation == .disposing { reconnectAfterDispose = true; return }
+        guard !hasTransferOperation, !isConnectionBusy, !connectionState.isConnected else { return }
+        sessionID = UUID().uuidString
         connectionGeneration += 1
         capacityWarning = nil
-        DispatchQueue.main.async {
-            self.connectionState = .connecting
-            self.errorMessage = nil
-        }
+        self.connectionState = .connecting
+        self.errorMessage = nil
         
         operation = .initializing
-        let configuredTimeZone = deviceTimeZoneIdentifier(for: deviceId)
+        let configuredZone = UserDefaults.standard.string(forKey: "deviceTimeZone.\(deviceId)") ?? ""
         let input: [String: Any] = [
             "deviceId": self.deviceId,
-            "deviceTimeZone": configuredTimeZone.isEmpty ? TimeZone.current.identifier : configuredTimeZone
+            "deviceTimeZone": configuredZone.isEmpty ? TimeZone.current.identifier : configuredZone
         ]
-        if let jsonString = toJsonString(input) {
+        if let jsonString = requestJSON(input) {
             DispatchQueue.global(qos: .userInitiated).async {
                 jsonString.withCString { ptr in
                     GomtpInitialize(ptr, CallbackRouter.done)
@@ -550,12 +536,19 @@ final class MTPManager: ObservableObject {
     }
     
     func disconnectDevice() {
-        guard !hasTransferOperation else { return }
+        guard !hasTransferOperation, operation != .disposing else { return }
+        reconnectAfterDispose = false
+        connectionState = .disconnected
+        invalidateCapacityRefresh()
+        if operation == .initializing || operation == .fetchingStorages {
+            disconnectAfterConnect = true
+            return // Dispose only after the outstanding Initialize/FetchStorages callback.
+        }
         connectionGeneration += 1
         capacityWarning = nil
         operation = .disposing
         let input: [String: Any] = ["deviceId": self.deviceId]
-        if let jsonString = toJsonString(input) {
+        if let jsonString = requestJSON(input) {
             DispatchQueue.global(qos: .userInitiated).async {
                 jsonString.withCString { ptr in
                     GomtpDispose(ptr, CallbackRouter.done)
@@ -564,79 +557,11 @@ final class MTPManager: ObservableObject {
         }
     }
     
-    // MARK: – USB Hotplug & Retry Logic
-    private let maxRetryCount: Int = 1
-    private let retryDelay: TimeInterval = 2.0
-    private let initialCheckDelay: TimeInterval = 1.5  // Initial delay before checking connection status
-    
-    /// Handles USB device attachment/detachment events
-    private func handleUSBEvent(attached: Bool) {
-        DispatchQueue.main.async { [weak self] in
-            self?.errorMessage = nil
-            if case .error = self?.connectionState {
-                self?.connectionState = .disconnected
-            }
-        }
-        
-        // Debounce USB events - many events fire rapidly during plug/unplug.
-        // This prevents rapid-fire scans that could overwhelm the USB bus.
-        deviceScanWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.fetchAvailableDevices()
-        }
-        deviceScanWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: workItem)
-    }
-    
-    /// Attempts to connect with retry logic
-    private func attemptConnectWithRetry() {
-        // Check if already connected
-        if case .connected = connectionState {
-            print("MTPManager: Already connected, skipping retry")
-            hotplugRetryCount = 0
-            return
-        }
-        
-        // Attempt connection
-        connectDevice()
-        
-        // Register to monitor for success/failure
-        // We'll check the connection state after a delay to allow device initialization
-        DispatchQueue.main.asyncAfter(deadline: .now() + initialCheckDelay) { [weak self] in
-            self?.checkConnectionAndRetry()
-        }
-    }
-    
-    /// Checks if connection succeeded, retries if needed
-    private func checkConnectionAndRetry() {
-        // If connected, reset retry count and return
-        if case .connected = connectionState {
-            print("MTPManager: Connection successful, retry count reset")
-            hotplugRetryCount = 0
-            return
-        }
-        
-        // If failed, attempt retry
-        hotplugRetryCount += 1
-        print("MTPManager: Connection failed, retry attempt \(hotplugRetryCount)/\(maxRetryCount)")
-        
-        if hotplugRetryCount >= maxRetryCount {
-            print("MTPManager: Max retries reached, giving up")
-            hotplugRetryCount = 0
-            return
-        }
-        
-        // Schedule next retry
-        retryTimer?.invalidate()
-        retryTimer = Timer.scheduledTimer(withTimeInterval: retryDelay, repeats: false) { [weak self] _ in
-            print("MTPManager: Attempting retry \(self?.hotplugRetryCount ?? 0 + 1)...")
-            self?.attemptConnectWithRetry()
-        }
-    }
+    // USB Hotplug & Retry Logic removed — now handled by MultiDeviceCoordinator.
     
     // MARK: – Navigation
     func navigate(to directory: MTPFile) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard directory.isDirectory else { return }
         let newPath = currentPath == "/" ? "/\(directory.name)" : "\(currentPath)/\(directory.name)"
         navigationStack.append(newPath)
@@ -644,14 +569,14 @@ final class MTPManager: ObservableObject {
     }
     
     func navigateBack() {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard canGoBack else { return }
         navigationStack.removeLast()
         loadFiles(at: currentPath)
     }
     
     func navigate(toIndex index: Int) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard index < navigationStack.count else { return }
         navigationStack = Array(navigationStack.prefix(index + 1))
         loadFiles(at: currentPath)
@@ -660,7 +585,7 @@ final class MTPManager: ObservableObject {
     /// Navigate directly to an absolute path (e.g. "/Pictures/Screenshots").
     /// Builds the full breadcrumb navigation stack from "/" to the target.
     func navigateToPath(_ path: String) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard selectedStorage != nil else { return }
         var stack: [String] = ["/"]
         let components = path.split(separator: "/").map(String.init)
@@ -675,14 +600,12 @@ final class MTPManager: ObservableObject {
     
     // MARK: – File Listing
     func loadFiles(at path: String) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard let storage = selectedStorage else { return }
         guard storage.id != "" else { return }
         
-        DispatchQueue.main.async { [weak self] in
-            self?.directoryWarning = nil
-            self?.isLoading = true
-        }
+        directoryWarning = nil
+        isLoading = true
         
         let storageId = self.uint32FromStorageId(storage.id)
         let skipHiddenFiles = false
@@ -696,7 +619,7 @@ final class MTPManager: ObservableObject {
             "skipHiddenFiles": skipHiddenFiles
         ]
         
-        guard let jsonString = self.toJsonString(input) else {
+        guard let jsonString = self.requestJSON(input) else {
             DispatchQueue.main.async { [weak self] in
                 self?.isLoading = false
             }
@@ -706,14 +629,14 @@ final class MTPManager: ObservableObject {
         operation = .walking
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
-                GomtpWalk(ptr, CallbackRouter.done)
+                GomtpWalk(ptr, CallbackRouter.walkDone)
             }
         }
     }
     
     // MARK: – Transfer
     func download(files: [MTPFile], destinationURL: URL) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard !files.isEmpty else { return }
         guard let storage = selectedStorage else { return }
         
@@ -737,7 +660,7 @@ final class MTPManager: ObservableObject {
             "preprocessFiles": preprocessFiles
         ]
         
-        guard let jsonString = toJsonString(input) else {
+        guard let jsonString = requestJSON(input) else {
             DispatchQueue.main.async { [weak self] in
                 self?.isTransferActive = false
                 self?.transferProgress = nil
@@ -749,10 +672,11 @@ final class MTPManager: ObservableObject {
         startDownload(jsonString)
     }
     
-    func upload(sourceURLs: [URL]) {
-        guard !hasTransferOperation else { return }
-        guard !sourceURLs.isEmpty else { return }
-        guard let storage = selectedStorage else { return }
+    @discardableResult
+    func upload(sourceURLs: [URL]) -> Bool {
+        guard canStartOperation else { return false }
+        guard !sourceURLs.isEmpty else { return false }
+        guard let storage = selectedStorage else { return false }
         
         DispatchQueue.main.async { [weak self] in
             self?.isTransferActive = true
@@ -773,72 +697,41 @@ final class MTPManager: ObservableObject {
             "preprocessFiles": preprocessFiles
         ]
         
-        guard let jsonString = toJsonString(input) else {
+        guard let jsonString = requestJSON(input) else {
             DispatchQueue.main.async { [weak self] in
                 self?.isTransferActive = false
                 self?.transferProgress = nil
             }
             endSecurityScopedAccess()
-            return
+            return false
         }
+        cancellationRequested = false
+        transferReport = nil
+        isLoading = false
         operation = .uploading
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
-                GomtpUploadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.done)
+                GomtpUploadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.transferDone)
             }
         }
+        return true
     }
     
     func downloadPromise(file: MTPFile, to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
-        if hasTransferOperation {
-            completion(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Another transfer is already running."
-            ]))
-            return
-        }
-        guard let storage = selectedStorage else {
-            completion(NSError(domain: "MTPManager.Transfer", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "No storage selected."
-            ]))
-            return
-        }
-        
-        transferCompletion = completion
-        DispatchQueue.main.async { [weak self] in
-            self?.isTransferActive = true
-            self?.transferProgress = 0
-        }
-        
-        let storageId = self.uint32FromStorageId(storage.id)
-        let sources = [file.path]
-        let destination = destinationFolderURL.path
-        let preprocessFiles = true
-        
-        let input: [String: Any] = [
-            "deviceId": self.deviceId,
-            "storageId": Int(storageId),
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": preprocessFiles
-        ]
-        
-        guard let jsonString = toJsonString(input) else {
-            DispatchQueue.main.async { [weak self] in
-                self?.isTransferActive = false
-                self?.transferProgress = nil
-            }
-            finishTransferCompletion(errorString: "Failed to encode download payload.")
-            return
-        }
-        
-        operation = .downloading
-        startDownload(jsonString)
+        downloadPromiseBatch(files: [file], to: destinationFolderURL, completion: completion)
     }
-    
-    /// Download multiple files from device as a batch promise (for drag-to-Finder).
-    /// Sends all file paths in a single GomtpDownloadFiles call for proper "n of n" progress.
+
+    /// Reuse the same per-device download for Finder's batch file promises.
     func downloadPromiseBatch(files: [MTPFile], to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
-        if hasTransferOperation {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { self.downloadPromiseBatch(files: files, to: destinationFolderURL, completion: completion) }
+            return
+        }
+        guard !files.isEmpty else {
+            completion(nil)
+            return
+        }
+        if !canStartOperation {
             completion(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Another transfer is already running."
             ]))
@@ -860,16 +753,17 @@ final class MTPManager: ObservableObject {
         let storageId = self.uint32FromStorageId(storage.id)
         let sources = files.map(\.path)
         let destination = destinationFolderURL.path
+        let preprocessFiles = true
         
         let input: [String: Any] = [
             "deviceId": self.deviceId,
             "storageId": Int(storageId),
             "sources": sources,
             "destination": destination,
-            "preprocessFiles": true
+            "preprocessFiles": preprocessFiles
         ]
         
-        guard let jsonString = toJsonString(input) else {
+        guard let jsonString = requestJSON(input) else {
             DispatchQueue.main.async { [weak self] in
                 self?.isTransferActive = false
                 self?.transferProgress = nil
@@ -883,7 +777,7 @@ final class MTPManager: ObservableObject {
     }
     
     func downloadAndPreview(file: MTPFile, to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
-        if operation != .none && operation != .walking {
+        if !canStartOperation {
             completion(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Another operation is running."
             ]))
@@ -911,7 +805,7 @@ final class MTPManager: ObservableObject {
             "preprocessFiles": preprocessFiles
         ]
         
-        guard let jsonString = toJsonString(input) else {
+        guard let jsonString = requestJSON(input) else {
             finishTransferCompletion(errorString: "Failed to encode download payload.")
             return
         }
@@ -921,7 +815,7 @@ final class MTPManager: ObservableObject {
     }
     
     func deleteFiles(_ filesToDelete: [MTPFile]) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard !filesToDelete.isEmpty else { return }
         guard let storage = selectedStorage else { return }
         
@@ -934,7 +828,7 @@ final class MTPManager: ObservableObject {
             "files": filePaths
         ]
         
-        guard let jsonString = toJsonString(input) else { return }
+        guard let jsonString = requestJSON(input) else { return }
         operation = .deleting
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -944,7 +838,7 @@ final class MTPManager: ObservableObject {
     }
     
     func createFolder(named name: String) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard let storage = selectedStorage else { return }
         
         if files.contains(where: { $0.name == name }) {
@@ -966,7 +860,7 @@ final class MTPManager: ObservableObject {
             "storageId": Int(storageId),
             "fullPath": fullPath
         ]
-        guard let jsonString = toJsonString(input) else { return }
+        guard let jsonString = requestJSON(input) else { return }
         operation = .makingDirectory
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -976,7 +870,7 @@ final class MTPManager: ObservableObject {
     }
     
     func renameFile(_ file: MTPFile, to newName: String) {
-        guard !hasTransferOperation else { return }
+        guard canStartOperation else { return }
         guard let storage = selectedStorage else { return }
         
         if file.name != newName && files.contains(where: { $0.name == newName }) {
@@ -999,7 +893,7 @@ final class MTPManager: ObservableObject {
             "newFileName": newName
         ]
         
-        guard let jsonString = toJsonString(input) else { return }
+        guard let jsonString = requestJSON(input) else { return }
         operation = .renaming
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -1009,6 +903,8 @@ final class MTPManager: ObservableObject {
     }
     
     private func startDownload(_ jsonString: String) {
+        cancellationRequested = false
+        isLoading = false
         downloadRequestJSON = jsonString
         downloadRetryConfirmed = false
         transferReport = nil
@@ -1020,7 +916,7 @@ final class MTPManager: ObservableObject {
     private func sendDownload(_ jsonString: String) {
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
-                GomtpDownloadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.done)
+                GomtpDownloadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.transferDone)
             }
         }
     }
@@ -1031,7 +927,7 @@ final class MTPManager: ObservableObject {
         if continueDownload, let original = downloadRequestJSON,
            var input = try? JSONSerialization.jsonObject(with: Data(original.utf8)) as? [String: Any] {
             input["preprocessFiles"] = false
-            if let jsonString = toJsonString(input) {
+            if let jsonString = requestJSON(input) {
                 downloadRetryConfirmed = true
                 isTransferActive = operation != .silentDownloading
                 sendDownload(jsonString)
@@ -1053,10 +949,11 @@ final class MTPManager: ObservableObject {
             resolveDownloadPreflight(continueDownload: false)
             return
         }
-        guard isTransferActive else { return }
+        guard hasTransferOperation, !cancellationRequested, let transferID = requestIDs[.operation] else { return }
+        cancellationRequested = true
         
-        let input: [String: Any] = ["deviceId": self.deviceId]
-        guard let jsonString = toJsonString(input) else { return }
+        let input: [String: Any] = ["deviceId": self.deviceId, "transferRequestId": transferID]
+        guard let jsonString = requestJSON(input, channel: .cancel) else { return }
         
         // Fire-and-forget: CancelTransfer uses its own callback that does NOT
         // go through the operation state machine (similar to FetchAvailableDevices).
@@ -1067,9 +964,7 @@ final class MTPManager: ObservableObject {
         }
     }
     
-    private func handleCancelDone(jsonPtr: UnsafeMutablePointer<CChar>?) {
-        guard let jsonPtr else { return }
-        let jsonString = String(cString: jsonPtr)
+    private func handleCancelDone(jsonString: String) {
         
         if let errorString = parseEnvelopeErrorOnly(jsonString) {
             print("MTPManager: CancelTransfer error: \(errorString)")
@@ -1087,24 +982,21 @@ final class MTPManager: ObservableObject {
     func reconnectAndRestore(to targetPath: String) {
         connectionGeneration += 1
         capacityWarning = nil
+        reconnectAfterDispose = true
         let savedPath = targetPath
-        let savedDeviceId = self.deviceId
         
         // Save the path to restore after reconnection
         pendingNavigationPath = savedPath
-        
-        // Queue reconnection to the same device after dispose completes
-        pendingDeviceId = savedDeviceId
+        pendingStorageID = selectedStorage?.id
+        invalidateCapacityRefresh()
         
         // Show connecting state while we reset
         connectionState = .connecting
         
-        // Dispose the corrupt MTP session.
-        // handleDone(.disposing) will see pendingDeviceId and call connectDevice().
-        // handleDone(.fetchingStorages) will see pendingNavigationPath and navigate there.
+        // Dispose the corrupt MTP session, then reconnect.
         operation = .disposing
-        let input: [String: Any] = ["deviceId": savedDeviceId]
-        if let jsonString = toJsonString(input) {
+        let input: [String: Any] = ["deviceId": self.deviceId]
+        if let jsonString = requestJSON(input) {
             DispatchQueue.global(qos: .userInitiated).async {
                 jsonString.withCString { ptr in
                     GomtpDispose(ptr, CallbackRouter.done)
@@ -1120,9 +1012,17 @@ final class MTPManager: ObservableObject {
         return error.contains("ErrorDeviceChanged") || error.contains("LIBUSB_ERROR_NO_DEVICE")
     }
     
-    private func handleDeviceDisconnected() {
+    func handleDeviceDisconnected(notifyCoordinator: Bool = true) {
+        let previousSessionID = sessionID
+        disconnectAfterConnect = false
+        requestIDs.removeAll()
+        invalidateCapacityRefresh()
+        pendingNavigationPath = nil
+        pendingStorageID = nil
         connectionGeneration += 1
         capacityWarning = nil
+        directoryWarning = nil
+        reconnectAfterDispose = false
         connectionState = .disconnected
         files = []
         navigationStack = []
@@ -1132,9 +1032,79 @@ final class MTPManager: ObservableObject {
         transferProgress = nil
         transferStats = nil
         silentTransferStats = nil
+        cachedDeviceInfo = nil
         operation = .none
         finishTransferCompletion(errorString: "Device disconnected.")
         errorMessage = nil
+        sessionID = UUID().uuidString
+
+        if !deviceId.isEmpty {
+            disposeBackendSession(sessionId: previousSessionID)
+        }
+        if notifyCoordinator, !deviceId.isEmpty {
+            let id = deviceId
+            DispatchQueue.main.async { [weak self] in
+                self?.onUnexpectedDisconnect?(id)
+            }
+        }
+    }
+
+    /// Resets local session state and disposes the Go backend container immediately when IOKit
+    /// reports that this device's USB state changed (mode switch, interface detach, or port reset).
+    func resetForUSBStateChange(disposeBackend: Bool = true) {
+        let previousSessionID = sessionID
+        disconnectAfterConnect = false
+        reconnectAfterDispose = false
+        requestIDs.removeAll()
+        invalidateCapacityRefresh()
+        pendingNavigationPath = nil
+        pendingStorageID = nil
+        connectionGeneration += 1
+        capacityWarning = nil
+        directoryWarning = nil
+        connectionState = .disconnected
+        files = []
+        navigationStack = []
+        selectedStorage = nil
+        isLoading = false
+        isTransferActive = false
+        transferProgress = nil
+        transferStats = nil
+        silentTransferStats = nil
+        cachedDeviceInfo = nil
+        operation = .none
+        finishTransferCompletion(errorString: "Device USB state changed.")
+        errorMessage = nil
+        sessionID = UUID().uuidString
+
+        if disposeBackend, !deviceId.isEmpty {
+            disposeBackendSession(sessionId: previousSessionID)
+        }
+    }
+
+    /// Releases an open Go backend container after a failed connection step (e.g. `No storages found`)
+    /// without altering the Swift UI `.error` state.
+    private func disposeStaleBackendSession() {
+        guard !deviceId.isEmpty else { return }
+        let previousSessionID = sessionID
+        sessionID = UUID().uuidString
+        disposeBackendSession(sessionId: previousSessionID)
+    }
+
+    /// Fire-and-forget backend dispose that does not occupy `operation` (so reconnect/rescan isn't blocked).
+    private func disposeBackendSession(sessionId: String) {
+        guard !deviceId.isEmpty else { return }
+        let input: [String: Any] = [
+            "deviceId": self.deviceId,
+            "sessionId": sessionId,
+            "requestId": UUID().uuidString
+        ]
+        guard let jsonString = toJsonString(input) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            jsonString.withCString { ptr in
+                GomtpDispose(ptr, CallbackRouter.ignore)
+            }
+        }
     }
     
     private func beginSecurityScopedAccess(sourceURLs: [URL]) {
@@ -1155,6 +1125,7 @@ final class MTPManager: ObservableObject {
     }
     
     private func finishTransferCompletion(errorString: String?) {
+        cancellationRequested = false
         downloadRequestJSON = nil
         downloadRetryConfirmed = false
         pendingDownloadConfirmation = nil
@@ -1170,6 +1141,12 @@ final class MTPManager: ObservableObject {
         }
     }
     
+    private func invalidateCapacityRefresh() {
+        requestIDs.removeValue(forKey: .capacity)
+        capacityRefreshContext = nil
+        capacityRefreshRequested = false
+    }
+
     /// Separate callback routing lets capacity refresh coexist with the directory walk.
     /// Backend locking serializes device access; this does not replace `operation`.
     func refreshStorageCapacity() {
@@ -1178,7 +1155,7 @@ final class MTPManager: ObservableObject {
             capacityRefreshRequested = true
             return
         }
-        guard let jsonString = toJsonString(["deviceId": deviceId]) else { return }
+        guard let jsonString = requestJSON(["deviceId": deviceId], channel: .capacity) else { return }
         capacityRefreshContext = (deviceId, connectionGeneration)
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -1224,46 +1201,7 @@ final class MTPManager: ObservableObject {
         capacityWarning = nil
     }
 
-    func fetchAvailableDevices() {
-        // NOTE: Does NOT set `operation` - device scanning is completely independent
-        // of the MTP operation state machine. This prevents clobbering in-flight
-        // operations (Walk, Upload, etc.) whose callbacks would be misrouted.
-        DispatchQueue.global(qos: .userInitiated).async {
-            GomtpFetchAvailableDevices(CallbackRouter.deviceListDone)
-        }
-    }
-    
-    func switchDevice(to newDeviceId: String) {
-        guard !hasTransferOperation else { return }
-        guard !newDeviceId.isEmpty else { return }
-        
-        // If already connected to this device, do nothing.
-        if case .connected = connectionState, self.deviceId == newDeviceId {
-            return
-        }
-        if case .connecting = connectionState, self.deviceId == newDeviceId {
-            return
-        }
-        
-        // If we're already disposing, queue the next device and wait.
-        if case .disposing = operation {
-            pendingDeviceId = newDeviceId
-            return
-        }
-        
-        // Disconnect current device if needed, then connect after dispose completes.
-        switch connectionState {
-        case .connected, .connecting, .error:
-            pendingDeviceId = newDeviceId
-            disconnectDevice()
-            return
-        case .disconnected:
-            break
-        }
-        
-        self.deviceId = newDeviceId
-        self.connectDevice()
-    }
+    // fetchAvailableDevices and switchDevice removed — now handled by MultiDeviceCoordinator.
     
     private func uint32FromStorageId(_ storageId: String) -> UInt32 {
         if let v = UInt32(storageId) { return v }
@@ -1271,6 +1209,16 @@ final class MTPManager: ObservableObject {
         return 0
     }
     
+    private func requestJSON(_ input: [String: Any], channel: RequestChannel = .operation) -> String? {
+        var input = input
+        let id = UUID().uuidString
+        input["requestId"] = id
+        input["sessionId"] = sessionID
+        guard let json = toJsonString(input) else { return nil }
+        requestIDs[channel] = id
+        return json
+    }
+
     private func toJsonString(_ object: Any) -> String? {
         guard JSONSerialization.isValidJSONObject(object) else { return nil }
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return nil }

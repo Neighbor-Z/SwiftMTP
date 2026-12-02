@@ -1,18 +1,22 @@
 import SwiftUI
 
 struct SidebarView: View {
+    @EnvironmentObject private var coordinator: MultiDeviceCoordinator
     @ObservedObject var manager: MTPManager
     @Binding var selectedStorage: MTPStorage?
     @Binding var selectedFavoriteID: UUID?
     @ObservedObject var favoritesManager: FavoritesManager
     var onFavoriteSelected: (FavoriteItem) -> Void
+    var onOpenDeviceSession: (String) -> Void = { _ in }
 
     @State private var showFolderNotFoundAlert = false
     @State private var draggingItem: FavoriteItem?
+    @State private var managerRefreshToken: UInt64 = 0
 
     var body: some View {
+        let _ = managerRefreshToken
         List {
-            if manager.availableDevices.isEmpty {
+            if coordinator.availableDevices.isEmpty {
                 noDeviceView
             } else {
                 // MARK: – Favorites Section
@@ -33,7 +37,7 @@ struct SidebarView: View {
 
                 // MARK: – Devices Section
                 Section(String(localized: "Devices")) {
-                    ForEach(manager.availableDevices) { device in
+                    ForEach(coordinator.availableDevices) { device in
                         deviceSection(device)
                     }
                 }
@@ -45,6 +49,14 @@ struct SidebarView: View {
             Button(String(localized: "OK"), role: .cancel) {}
         } message: {
             Text("The folder does not exist on this device.")
+        }
+        .onReceive(coordinator.$sessionReadinessGeneration) { _ in
+            // sessionReadinessGeneration changes on connect;
+            // force re-evaluation of isConnecting/isConnected/isErrored
+            managerRefreshToken &+= 1
+        }
+        .onReceive(coordinator.$connectedManagers) { _ in
+            managerRefreshToken &+= 1
         }
     }
 
@@ -79,6 +91,13 @@ struct SidebarView: View {
             selectedFavoriteID = item.id
             handleFavoriteTap(item)
         }
+        .onHover { isHovering in
+            if isHovering {
+                NSCursor.pointingHand.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
         .listRowBackground(
             RoundedRectangle(cornerRadius: 6)
                 .fill(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
@@ -104,8 +123,10 @@ struct SidebarView: View {
     // MARK: – Device Section
     @ViewBuilder
     private func deviceSection(_ info: MTPDeviceInfo) -> some View {
+        let deviceManager = coordinator.connectedManagers[info.id]
         let isConnected = isConnected(info)
         let isConnecting = isConnecting(info)
+        let isErrored = isErrored(info)
         
         Group {
             HStack {
@@ -118,9 +139,65 @@ struct SidebarView: View {
                 if isConnecting {
                     ProgressView()
                         .controlSize(.small)
-                } else if !isConnected {
+                } else if isErrored {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .font(.system(size: 12))
+                            .help({
+                                if case .error(let msg) = coordinator.connectedManagers[info.id]?.connectionState {
+                                    return msg
+                                }
+                                return String(localized: "Connection Error")
+                            }())
+                        Button {
+                            coordinator.connectDevice(info.id)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 14, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.1))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Retry Connection"))
+                    }
+                } else if isConnected {
+                    if coordinator.hasOpenSession(for: info.id) && info.id != manager.deviceId {
+                        // Device has its own window — show jump-to button
+                        Button {
+                            _ = coordinator.focusSession(info.id)
+                        } label: {
+                            Image(systemName: "arrow.right.circle")
+                                .font(.system(size: 14, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.1))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Switch to Device Window"))
+                    } else if !coordinator.hasOpenSession(for: info.id) {
+                        // Connected but no window yet — open in new tab
+                        Button {
+                            onOpenDeviceSession(info.id)
+                        } label: {
+                            Image(systemName: "cable.connector.horizontal")
+                                .font(.system(size: 18, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor.opacity(0.1))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(String(localized: "Open Device in New Tab"))
+                    }
+                    // If info.id == manager.deviceId, this is the current device — no button needed
+                } else {
+                    // Not connected — show connect button
                     Button {
-                        manager.switchDevice(to: info.id)
+                        coordinator.connectDevice(info.id)
                     } label: {
                         Image(systemName: "cable.connector.horizontal")
                             .font(.system(size: 18, weight: .bold))
@@ -135,10 +212,10 @@ struct SidebarView: View {
             }
             .padding(.vertical, 8)
             .contentShape(Rectangle())
-            
-            if isConnected, case .connected(let connectedDevice) = manager.connectionState {
-                ForEach(connectedDevice.storages) { storage in
-                    storageRow(storage)
+
+            if isConnected, case .connected(let connectedDevice) = deviceManager?.connectionState {
+                ForEach(connectedDevice.storages.map { DeviceStorageItem(deviceId: info.id, storage: $0) }) { item in
+                    storageRow(item.storage, deviceId: item.deviceId)
                         .padding(.leading, 12)
                 }
             }
@@ -146,26 +223,41 @@ struct SidebarView: View {
     }
 
     private func isConnected(_ info: MTPDeviceInfo) -> Bool {
-        if case .connected = manager.connectionState, manager.deviceId == info.id {
+        if case .connected = coordinator.connectedManagers[info.id]?.connectionState {
             return true
         }
         return false
     }
 
     private func isConnecting(_ info: MTPDeviceInfo) -> Bool {
-        if case .connecting = manager.connectionState, manager.deviceId == info.id {
+        if case .connecting = coordinator.connectedManagers[info.id]?.connectionState {
+            return true
+        }
+        return false
+    }
+
+    private func isErrored(_ info: MTPDeviceInfo) -> Bool {
+        if case .error = coordinator.connectedManagers[info.id]?.connectionState {
             return true
         }
         return false
     }
 
     // MARK: – Storage Row
-    private func storageRow(_ storage: MTPStorage) -> some View {
+    private func storageRow(_ storage: MTPStorage, deviceId: String) -> some View {
         Button {
-            selectedStorage = storage
-            manager.selectedStorage = storage
-            manager.navigationStack = ["/"]
-            manager.loadFiles(at: "/")
+            if deviceId == manager.deviceId {
+                // Same device — switch storage directly
+                manager.selectStorage(storage.id)
+            } else if coordinator.hasOpenSession(for: deviceId) {
+                // Device has its own window — focus it and select storage
+                coordinator.requestSelectStorage(storage, for: deviceId)
+                _ = coordinator.focusSession(deviceId)
+            } else {
+                // Device has no window — open new tab
+                coordinator.requestSelectStorage(storage, for: deviceId)
+                onOpenDeviceSession(deviceId)
+            }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "internaldrive")
@@ -194,11 +286,11 @@ struct SidebarView: View {
             .padding(.vertical, 4)
         }
         .buttonStyle(.plain)
-        .listRowBackground(selectedStorage?.id == storage.id ? Color.accentColor.opacity(0.15) : Color.clear)
+        .listRowBackground(deviceId == manager.deviceId && selectedStorage?.id == storage.id ? Color.accentColor.opacity(0.15) : Color.clear)
     }
 
     private func storageColor(_ s: MTPStorage) -> Color {
-        guard s.hasCapacityInfo else { return .accentColor }
+        guard s.hasCapacityInfo else { return .secondary }
         let ratio = Double(s.usedSpace) / Double(s.totalSpace)
         if ratio > 0.9 { return .red }
         if ratio > 0.75 { return .orange }
@@ -224,6 +316,13 @@ struct SidebarView: View {
         .listRowBackground(Color.clear)
         //.listRowSeparator(.hidden)
     }
+}
+
+private struct DeviceStorageItem: Identifiable {
+    let deviceId: String
+    let storage: MTPStorage
+
+    var id: String { "\(deviceId)::\(storage.id)" }
 }
 
 // MARK: – Drag & Drop Delegate for Favorites Reordering

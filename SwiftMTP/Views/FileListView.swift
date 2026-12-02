@@ -267,20 +267,11 @@ private struct FileListTableRepresentable: NSViewRepresentable {
         private var isSyncingSelection = false
         
         // Batch promise drag state
-        private var promiseDragFiles: [MTPFile] = []
-        private var promiseBatchStarted = false
-        private var promiseBatchError: Error? = nil
-        private var promiseBatchSemaphore = DispatchSemaphore(value: 0)
+        private var promiseBatch = MTPFilePromiseBatch()
         
         // Quick Look
         let qlHelper = QuickLookHelper()
         
-        private static let sharedPromiseQueue: OperationQueue = {
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
-            queue.qualityOfService = .userInitiated
-            return queue
-        }()
 
         private lazy var dateFormatter: DateFormatter = {
             let formatter = DateFormatter()
@@ -354,18 +345,16 @@ private struct FileListTableRepresentable: NSViewRepresentable {
             let file = parent.files[row]
             let type: UTType = file.isDirectory ? .folder : (UTType(filenameExtension: file.extension_) ?? .data)
             let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
-            provider.userInfo = file.id as NSString
+            provider.userInfo = MTPFilePromise(file: file, batch: promiseBatch)
             return provider
         }
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
-            promiseDragFiles = rowIndexes.compactMap { idx -> MTPFile? in
+            promiseBatch.files = rowIndexes.compactMap { idx -> MTPFile? in
                 guard idx >= 0, idx < parent.files.count else { return nil }
                 return parent.files[idx]
             }
-            promiseBatchStarted = false
-            promiseBatchError = nil
-            promiseBatchSemaphore = DispatchSemaphore(value: 0)
+            promiseBatch = MTPFilePromiseBatch()
         }
 
         func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
@@ -373,27 +362,17 @@ private struct FileListTableRepresentable: NSViewRepresentable {
         }
 
         func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-            let destination = FilePromiseHelper.normalizedPromiseDestination(url)
-            
-            if !promiseBatchStarted {
-                // First promise: trigger batch download of ALL dragged files
-                promiseBatchStarted = true
-                parent.manager.downloadPromiseBatch(files: promiseDragFiles, to: destination) { [weak self] error in
-                    self?.promiseBatchError = error
-                    self?.promiseBatchSemaphore.signal()
-                }
-                // Block on sharedPromiseQueue (NOT main thread) until batch completes
-                promiseBatchSemaphore.wait()
-                completionHandler(promiseBatchError)
-            } else {
-                // Subsequent promises: batch already completed (serial queue),
-                // file is already at destination. Return immediately.
-                completionHandler(promiseBatchError)
+            guard let promise = filePromiseProvider.userInfo as? MTPFilePromise else {
+                completionHandler(NSError(domain: "MTPManager.Transfer", code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing file promise batch."]))
+                return
             }
+            promise.batch.write(to: FilePromiseHelper.normalizedPromiseDestination(url),
+                                manager: parent.manager, completion: completionHandler)
         }
 
         func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-            Self.sharedPromiseQueue
+            OperationQueue.main
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {

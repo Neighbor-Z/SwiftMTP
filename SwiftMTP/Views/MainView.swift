@@ -3,8 +3,8 @@ import Foundation
 import AppKit
 
 struct MainView: View {
-    var mainWindowID: UUID? = nil
-    @StateObject private var manager = MTPManager()
+    @EnvironmentObject private var coordinator: MultiDeviceCoordinator
+
     @StateObject private var favoritesManager = FavoritesManager()
     @State private var selection: Set<MTPFile.ID> = []
     @State private var isShowingNewFolderDialog = false
@@ -26,7 +26,32 @@ struct MainView: View {
     @State private var customFolderPath = ""
     @State private var isShowingAISearch = false
     @StateObject private var aiNLSearch = AINaturalLanguageSearchManager()
-    
+    @State private var windowID = UUID()
+    @State private var isWindowClosed = false
+    @ObservedObject private var windowManager = WindowManager.shared
+    @State private var registeredWindow: NSWindow?
+    // A Boolean toggle can cancel out when multiple manager changes arrive before a render.
+    @State private var managerRefreshToken: UInt64 = 0
+    /// Reactively resolved manager — updated when coordinator.connectedManagers changes.
+    @State private var resolvedManager: MTPManager?
+    /// Tracks the bound deviceId for fixed-device windows; migrates automatically if the same
+    /// physical device re-enumerates with a different productId after switching USB modes.
+    @State private var boundDeviceId: String?
+
+    let deviceId: String?
+
+    private var manager: MTPManager {
+        if let resolvedManager { return resolvedManager }
+        if let boundDeviceId { return coordinator.manager(for: boundDeviceId) }
+        // nil-deviceId window with no auto-resolved device → placeholder
+        return coordinator.placeholderManager
+    }
+
+    init(deviceId: String? = nil) {
+        self.deviceId = deviceId
+        _boundDeviceId = State(initialValue: deviceId)
+    }
+
     // AI Analysis State (Persists until app exit)
     @State private var aiHelpResult: String?
     @State private var isAIProcessing = false
@@ -34,7 +59,10 @@ struct MainView: View {
     // Quick Action (Finder "Send to SwiftMTP") State
     @State private var activeShareRequest: ShareRequest?
     @State private var isSharePickerActive = false
-    @State private var pendingShareTransfer: (request: ShareRequest, destination: String)?
+    @State private var selectedShareDeviceID: String?
+    @State private var pendingShareTransfer: (
+        request: ShareRequest, manager: MTPManager, storageID: String, destination: String
+    )?
     @ObservedObject private var quickActionState = QuickActionState.shared
 
     @EnvironmentObject private var viewModeSettings: ViewModeSettings
@@ -59,38 +87,352 @@ struct MainView: View {
         }
     }
 
+    private var shareManager: MTPManager {
+        if let selectedShareDeviceID {
+            return coordinator.manager(for: selectedShareDeviceID)
+        }
+        return manager.deviceId.isEmpty ? coordinator.manager(for: nil) : manager
+    }
+
     private func presentNextShareRequest() {
-        // SwiftUI can retain a closed window's view and its subscriptions.
-        // Only the current main window may consume a pending request.
-        guard WindowManager.shared.isMainWindow(id: mainWindowID),
-              !isSharePickerActive, pendingShareTransfer == nil,
-              !manager.isTransferActive, manager.transferReport == nil, let request = quickActionState.takeNext() else { return }
+        guard windowManager.isShareWindow(id: windowID),
+              !isSharePickerActive, pendingShareTransfer == nil else { return }
+        guard !quickActionState.requests.isEmpty else {
+            windowManager.releaseShareWindow(id: windowID)
+            return
+        }
+        guard !manager.isTransferBusy, !shareManager.isTransferBusy,
+              manager.transferReport == nil, shareManager.transferReport == nil,
+              registeredWindow?.attachedSheet == nil,
+              let request = quickActionState.takeNext() else { return }
+        selectedShareDeviceID = nil
         isSharePickerActive = true
         activeShareRequest = request
+        windowManager.showMainWindow()
     }
 
     private func sharePickerDidDismiss() {
         isSharePickerActive = false
+        guard !isWindowClosed else { return }
         guard let transfer = pendingShareTransfer else {
             presentNextShareRequest()
             return
         }
         pendingShareTransfer = nil
-        // Start the transfer only after the picker is gone, so the transfer
-        // sheet never competes with it for the same window.
+        let target = transfer.manager
+        // A disconnect/reconnect or storage change during dismissal must never
+        // send the files to a different device or storage.
+        guard coordinator.connectedManagers[target.deviceId] === target,
+              target.connectionState.isConnected, !target.isTransferBusy, target.transferReport == nil,
+              target.selectedStorage?.id == transfer.storageID else {
+            quickActionState.requeue(transfer.request)
+            presentNextShareRequest()
+            return
+        }
         var stack = ["/"]
         var current = ""
         for component in transfer.destination.split(separator: "/") {
             current += "/\(component)"
             stack.append(current)
         }
-        manager.navigationStack = stack
-        manager.upload(sourceURLs: transfer.request.urls)
-        // upload synchronously acquires its own security scope before this
-        // request releases its access at the end of the method.
+        target.navigationStack = stack
+        // upload acquires its own security scope before the request is released.
+        guard target.upload(sourceURLs: transfer.request.urls) else {
+            quickActionState.requeue(transfer.request)
+            presentNextShareRequest()
+            return
+        }
+        if target !== manager { openDeviceSession(target.deviceId) }
+        DispatchQueue.main.async { presentNextShareRequest() }
     }
 
     var body: some View {
+        // Reading managerRefreshToken forces SwiftUI to re-evaluate the body
+        // whenever the underlying MTPManager publishes state changes
+        // (connectionState, navigationStack, isLoading, files, etc.).
+        let _ = managerRefreshToken
+        focusedContent
+    }
+
+    private var focusedContent: some View {
+        notificationContent
+            .focusedValue(\.isConnected, manager.connectionState.isConnected)
+            .focusedValue(\.canGoBack, manager.canGoBack)
+            .focusedValue(\.isTransferActive, manager.isTransferActive)
+            .focusedValue(\.isSelectedFilesEmpty, selectedFiles.isEmpty)
+            .focusedValue(\.isSingleItemSelected, selectedFiles.count == 1)
+            .focusedValue(
+                \.isSingleFileSelected, selectedFiles.count == 1 && !selectedFiles[0].isDirectory
+            )
+            .focusedValue(\.navigateToPathAction, { manager.navigateToPath($0) })
+            .focusedValue(\.navigateBackAction, { manager.navigateBack() })
+            .focusedValue(\.showFolderPromptAction, { isShowingGoToFolderDialog = true })
+            .focusedValue(\.showDeviceInfoAction, { isShowingDeviceInfo = true })
+            .focusedValue(\.showNewFolderAction, { isShowingNewFolderDialog = true })
+            .focusedValue(\.showRenameAction, showRenameDialog)
+            .focusedValue(
+                \.showDeleteConfirmationAction, { isShowingDeleteConfirmation = true }
+            )
+            .focusedValue(\.connectDeviceAction, openNextDeviceSession)
+            .focusedValue(\.disconnectDeviceAction, disconnectCurrentDevice)
+            .focusedValue(\.openFileAction, postOpenFileAction)
+            .focusedValue(\.quickLookAction, postQuickLookAction)
+    }
+
+    private var notificationContent: some View {
+        alertContent
+            .onReceive(quickActionState.$requests) { _ in
+                DispatchQueue.main.async { presentNextShareRequest() }
+            }
+            .onReceive(windowManager.$shareWindowID) { _ in
+                DispatchQueue.main.async { presentNextShareRequest() }
+            }
+            .onReceive(shareManager.$isTransferActive) { _ in
+                DispatchQueue.main.async { presentNextShareRequest() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { notification in
+                guard notification.object as? NSWindow === registeredWindow else { return }
+                DispatchQueue.main.async { presentNextShareRequest() }
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: NSNotification.Name("SwiftMTPImportAction"))
+            ) { notification in
+                guard NSApp.mainWindow === registeredWindow else { return }
+                if let urls = notification.userInfo?["urls"] as? [URL] {
+                    handleImport(urls)
+                }
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: NSNotification.Name("SwiftMTPExportAction"))
+            ) { notification in
+                guard NSApp.mainWindow === registeredWindow else { return }
+                if let destinationURL = notification.userInfo?["destinationURL"] as? URL {
+                    handleExport(destinationURL: destinationURL, files: selectedFiles)
+                }
+            }
+    }
+
+    private var alertContent: some View {
+        lifecycleContent
+            .alert("New Folder", isPresented: $isShowingNewFolderDialog) {
+                TextField("Folder name", text: $newFolderName)
+                Button("Cancel", role: .cancel) {}
+                Button("Create", action: createNewFolder)
+            } message: {
+                Text("Enter a name for the new folder.")
+            }
+            .alert(String(localized: "Rename"), isPresented: $isShowingRenameDialog) {
+                TextField(String(localized: "New Name"), text: $newFileName)
+                Button(String(localized: "Cancel"), role: .cancel) {}
+                Button(String(localized: "Rename"), action: renameSelectedFile)
+            } message: {
+                renameAlertMessage
+            }
+            .alert(
+                String(localized: "Replace and merge the existing items?"),
+                isPresented: $isShowingReplaceAlert
+            ) {
+                Button(String(localized: "Replace"), action: confirmImportReplace)
+                Button("Cancel", role: .cancel) { pendingImportURLs.removeAll() }
+            }
+            .alert(
+                String(localized: "Replace and merge the existing items?"),
+                isPresented: $isShowingExportReplaceAlert
+            ) {
+                Button(String(localized: "Replace"), action: confirmExportReplace)
+                Button("Cancel", role: .cancel) {
+                    pendingExportFiles.removeAll()
+                    pendingExportDestinationURL = nil
+                }
+            }
+            .confirmationDialog(
+                deleteDialogTitle, isPresented: $isShowingDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Delete", role: .destructive, action: deleteSelectedFiles)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This action cannot be undone.")
+            }
+            .alert(String(localized: "Folder Not Found"), isPresented: $isShowingFolderNotFound) {
+                Button(String(localized: "OK"), role: .cancel) {}
+            } message: {
+                Text("The folder does not exist on this device.")
+            }
+            .alert(String(localized: "Go to Folder"), isPresented: $isShowingGoToFolderDialog) {
+                TextField(String(localized: "/path/to/folder"), text: $customFolderPath)
+                Button(String(localized: "Cancel"), role: .cancel) { customFolderPath = "" }
+                Button(String(localized: "Go"), action: goToCustomFolder)
+            } message: {
+                Text(String(localized: "Enter the absolute path on the device."))
+            }
+            .alert(String(localized: "Item Exists"), isPresented: nameConflictAlertBinding) {
+                Button(String(localized: "OK"), role: .cancel) {}
+            } message: {
+                Text(String(localized: "A file or folder with the same name already exists."))
+            }
+    }
+
+    @ViewBuilder
+    private var renameAlertMessage: some View {
+        if let file = selectedFiles.first {
+            Text(String(format: String(localized: "Enter a new name for \"%@\"."), file.name))
+        }
+    }
+
+    private var lifecycleContent: some View {
+        presentationContent
+            .onChange(of: manager.connectionState) { newState in
+                if case .disconnected = newState {
+                    selection = []
+                    searchQuery = ""
+                    unfilteredFiles = nil
+                }
+                if case .error = newState {
+                    selection = []
+                }
+                registerCurrentWindowIfNeeded()
+            }
+            .onReceive(coordinator.$connectedManagers) { managers in
+                resolveSessionManager(using: managers)
+            }
+            .onReceive(coordinator.$sessionReadinessGeneration) { _ in
+                resolveSessionManager(using: coordinator.connectedManagers)
+            }
+            .onReceive(coordinator.$migratedDeviceIds) { _ in
+                resolveSessionManager(using: coordinator.connectedManagers)
+            }
+            .onReceive(manager.objectWillChange) { _ in managerRefreshToken &+= 1 }
+            .onReceive(coordinator.$pendingStorageSelection) { _ in
+                consumePendingStorageSelectionIfNeeded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) {
+                notification in
+                guard let window = notification.object as? NSWindow, window === registeredWindow
+                else { return }
+                isWindowClosed = true
+                windowManager.unregister(id: windowID)
+                if let request = activeShareRequest ?? pendingShareTransfer?.request {
+                    quickActionState.requeue(request)
+                }
+                activeShareRequest = nil
+                pendingShareTransfer = nil
+                registeredWindow = nil
+                coordinator.unregisterOpenSession(manager.deviceId, window: window)
+                DispatchQueue.main.async {
+                    if !quickActionState.requests.isEmpty { windowManager.showMainWindow() }
+                }
+            }
+            .onAppear {
+                resolveSessionManager(using: coordinator.connectedManagers)
+                consumePendingStorageSelectionIfNeeded()
+            }
+            .onChange(of: searchQuery, perform: handleSearchQueryChange)
+            .onChange(of: manager.currentPath) { _ in resetSelectionAndSearch() }
+    }
+
+    private var presentationContent: some View {
+        mainContent
+            .background(
+                WindowCaptureView { window in
+                    guard !isWindowClosed, registeredWindow !== window else { return }
+                    registeredWindow = window
+                    windowManager.register(window, id: windowID)
+                    registerCurrentWindowIfNeeded()
+                    presentNextShareRequest()
+                }
+            )
+            .animation(.easeInOut(duration: 0.18), value: manager.transferProgress != nil)
+            .animation(.easeInOut(duration: 0.18), value: manager.isTransferActive)
+            .animation(.easeInOut(duration: 0.18), value: isShowingDeviceInfo)
+            .sheet(item: $activeShareRequest, onDismiss: sharePickerDidDismiss) { request in
+                let target = shareManager
+                ShareDestinationPickerView(
+                    manager: target,
+                    availableDevices: coordinator.availableDevices,
+                    onSelectDevice: { id in
+                        selectedShareDeviceID = id
+                        if coordinator.connectedManagers[id] == nil { coordinator.connectDevice(id) }
+                    },
+                    pendingURLs: request.urls,
+                    onConfirm: { _, destination in
+                        guard let storage = target.selectedStorage else { return }
+                        pendingShareTransfer = (request, target, storage.id, destination)
+                        activeShareRequest = nil
+                    },
+                    onCancel: { activeShareRequest = nil }
+                )
+                .id(ObjectIdentifier(target))
+                .interactiveDismissDisabled(true)
+            }
+            .sheet(isPresented: transferOverlayBinding, onDismiss: { presentNextShareRequest() }) {
+                Group {
+                    if let confirmation = manager.pendingDownloadConfirmation {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("Download scan incomplete").font(.headline)
+                            Text("Some items could not be read. Continue with readable items?")
+                            ScrollView {
+                                Text(confirmation.issueDetails)
+                                    .font(.caption).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 200)
+                            HStack {
+                                Spacer()
+                                Button("Cancel", role: .cancel) {
+                                    manager.resolveDownloadPreflight(continueDownload: false)
+                                }
+                                .keyboardShortcut(.cancelAction)
+                                Button("Continue") {
+                                    manager.resolveDownloadPreflight(continueDownload: true)
+                                }
+                            }
+                        }
+                        .padding(20).frame(width: 460)
+                    } else if let report = manager.transferReport {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text(manager.transferReportTitle).font(.headline)
+                            ScrollView {
+                                Text(report).textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 240)
+                            HStack {
+                                Spacer()
+                                Button("OK") { manager.transferReport = nil }
+                                    .keyboardShortcut(.defaultAction)
+                            }
+                        }
+                        .padding(20).frame(width: 460)
+                    } else {
+                        TransferOverlay(
+                            stats: manager.transferStats,
+                            isPreparing: manager.isTransferActive && manager.transferStats == nil,
+                            onCancel: { manager.cancelTransfer() }
+                        )
+                    }
+                }
+                .interactiveDismissDisabled(true)
+            }
+            .popover(isPresented: $isShowingAISearch) {
+                ScrollView {
+                    AISearchSuggestionView(
+                        aiNLSearch: aiNLSearch,
+                        searchQuery: searchQuery,
+                        context: manager.lastDirectoryJson,
+                        onResult: handleAINLSearchResult
+                    )
+                }
+                .frame(width: 300, height: 80)
+                .padding()
+            }
+            .toolbar { toolbarContent }
+    }
+
+    @ViewBuilder
+    private var mainContent: some View {
         ZStack {
             contentView
             if isShowingDeviceInfo, let device = manager.connectionState.device {
@@ -104,261 +446,151 @@ struct MainView: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.18), value: manager.transferProgress != nil)
-        .animation(.easeInOut(duration: 0.18), value: manager.isTransferActive)
-        .animation(.easeInOut(duration: 0.18), value: isShowingDeviceInfo)
-        .sheet(
-            isPresented: Binding(
-                get: { manager.isTransferActive || manager.transferReport != nil },
-                set: { _ in }
-            ),
-            onDismiss: { presentNextShareRequest() }
-        ) {
-            Group {
-                if let confirmation = manager.pendingDownloadConfirmation {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("Download scan incomplete").font(.headline)
-                        Text("Some items could not be read. Continue with readable items?")
-                        ScrollView {
-                            Text(confirmation.issueDetails)
-                                .font(.caption).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 200)
-                        HStack {
-                            Spacer()
-                            Button("Cancel", role: .cancel) {
-                                manager.resolveDownloadPreflight(continueDownload: false)
-                            }
-                            .keyboardShortcut(.cancelAction)
-                            Button("Continue") {
-                                manager.resolveDownloadPreflight(continueDownload: true)
-                            }
-                        }
-                    }
-                    .padding(20).frame(width: 460)
-                } else if let report = manager.transferReport {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(manager.transferReportTitle).font(.headline)
-                        ScrollView {
-                            Text(report).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 240)
-                        HStack {
-                            Spacer()
-                            Button("OK") { manager.transferReport = nil }
-                                .keyboardShortcut(.defaultAction)
-                        }
-                    }
-                    .padding(20).frame(width: 460)
-                } else {
-                    TransferOverlay(
-                        stats: manager.transferStats,
-                        isPreparing: manager.isTransferActive && manager.transferStats == nil,
-                        onCancel: { manager.cancelTransfer() }
-                    )
-                }
-            }
-            .interactiveDismissDisabled(true)
+    }
+
+    private var selectedStorageBinding: Binding<MTPStorage?> {
+        Binding(
+            get: { manager.selectedStorage },
+            set: { if let storage = $0 { manager.selectStorage(storage.id) } }
+        )
+    }
+
+    private var nameConflictAlertBinding: Binding<Bool> {
+        Binding(
+            get: { manager.isShowingNameConflictAlert },
+            set: { manager.isShowingNameConflictAlert = $0 }
+        )
+    }
+
+    private var transferOverlayBinding: Binding<Bool> {
+        Binding(
+            get: { (manager.isTransferActive || manager.transferReport != nil) && !isSharePickerActive },
+            set: { _ in }
+        )
+    }
+
+    private func createNewFolder() {
+        let name = newFolderName.trimmingCharacters(in: .whitespaces)
+        if !name.isEmpty {
+            manager.createFolder(named: name)
         }
-        .popover(isPresented: $isShowingAISearch) {
-            ScrollView {
-                AISearchSuggestionView(
-                    aiNLSearch: aiNLSearch,
-                    searchQuery: searchQuery,
-                    context: manager.lastDirectoryJson,
-                    onResult: handleAINLSearchResult
-                )
-            }
-            .frame(width: 300, height: 80)
-            .padding()
+        newFolderName = ""
+    }
+
+    private func renameSelectedFile() {
+        let name = newFileName.trimmingCharacters(in: .whitespaces)
+        if let file = selectedFiles.first, !name.isEmpty {
+            manager.renameFile(file, to: name)
         }
-        .toolbar { toolbarContent }
-        .onChange(of: manager.connectionState) { newState in
-            if case .disconnected = newState {
-                selection = []
-            }
+        newFileName = ""
+    }
+
+    private func confirmImportReplace() {
+        guard !pendingImportURLs.isEmpty else { return }
+        manager.upload(sourceURLs: pendingImportURLs)
+        pendingImportURLs.removeAll()
+    }
+
+    private func confirmExportReplace() {
+        guard let destinationURL = pendingExportDestinationURL else { return }
+        guard !pendingExportFiles.isEmpty else { return }
+        manager.download(files: pendingExportFiles, destinationURL: destinationURL)
+        pendingExportFiles.removeAll()
+        pendingExportDestinationURL = nil
+    }
+
+    private func deleteSelectedFiles() {
+        manager.deleteFiles(selectedFiles)
+        selection = []
+    }
+
+    private func goToCustomFolder() {
+        let path = customFolderPath.trimmingCharacters(in: .whitespaces)
+        if !path.isEmpty {
+            navigateAndHandleError(to: path)
         }
-        .onChange(of: searchQuery) { query in
-            if query.isEmpty {
-                if let original = unfilteredFiles {
-                    manager.files = original
-                    unfilteredFiles = nil
-                }
-            } else {
-                if unfilteredFiles == nil {
-                    unfilteredFiles = manager.files
-                }
-                manager.files = unfilteredFiles!.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        customFolderPath = ""
+    }
+
+    private func handleSearchQueryChange(_ query: String) {
+        if query.isEmpty {
+            if let original = unfilteredFiles {
+                manager.files = original
+                unfilteredFiles = nil
+            }
+        } else {
+            if unfilteredFiles == nil {
+                unfilteredFiles = manager.files
+            }
+            manager.files = unfilteredFiles!.filter {
+                $0.name.localizedCaseInsensitiveContains(query)
             }
         }
-        .onChange(of: manager.currentPath) { _ in
-            selection = []
-            searchQuery = ""
-            unfilteredFiles = nil
+    }
+
+    private func resetSelectionAndSearch() {
+        selection = []
+        searchQuery = ""
+        unfilteredFiles = nil
+    }
+
+    private func showRenameDialog() {
+        if let first = selectedFiles.first {
+            newFileName = first.name
+            isShowingRenameDialog = true
         }
-        .alert("New Folder", isPresented: $isShowingNewFolderDialog) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Cancel", role: .cancel) {} //newFolderName = "" if "" is applied sometimes the textfield cannot get the folder name
-            Button("Create") {
-                if !newFolderName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    manager.createFolder(named: newFolderName.trimmingCharacters(in: .whitespaces))
-                }
-                newFolderName = ""
-            }
-        } message: {
-            Text("Enter a name for the new folder.")
+    }
+
+    private func openNextDeviceSession() {
+        // If our own device isn't connected, connect it first
+        if let boundDeviceId, !boundDeviceId.isEmpty, coordinator.connectedManagers[boundDeviceId] == nil {
+            coordinator.connectDevice(boundDeviceId)
+            return
         }
-        .alert(String(localized: "Rename"), isPresented: $isShowingRenameDialog) {
-            TextField(String(localized: "New Name"), text: $newFileName)
-            Button(String(localized: "Cancel"), role: .cancel) {
-                // newFileName = "" // if "" is applied sometimes the textfield cannot get the existing file name
-            }
-            Button(String(localized: "Rename")) {
-                if let file = selectedFiles.first, !newFileName.trimmingCharacters(in: .whitespaces).isEmpty {
-                    manager.renameFile(file, to: newFileName.trimmingCharacters(in: .whitespaces))
-                }
-                 newFileName = ""
-            }
-        } message: {
-            if let file = selectedFiles.first {
-                Text(String(format: String(localized: "Enter a new name for \"%@\"."), file.name))
-            }
+        if let nextDeviceId = coordinator.nextUnopenedSessionDeviceId(excluding: manager.deviceId) {
+            openDeviceSession(nextDeviceId)
+        } else if let deviceId = coordinator.nextUnconnectedDeviceId() {
+            coordinator.connectDevice(deviceId)
         }
-        .alert(String(localized: "Replace and merge the existing items?"), isPresented: $isShowingReplaceAlert) {
-            Button(String(localized: "Replace")) {
-                guard !pendingImportURLs.isEmpty else { return }
-                manager.upload(sourceURLs: pendingImportURLs)
-                pendingImportURLs.removeAll()
-            }
-            Button("Cancel", role: .cancel) {
-                pendingImportURLs.removeAll()
-            }
-        }
-        .alert(String(localized: "Replace and merge the existing items?"), isPresented: $isShowingExportReplaceAlert) {
-            Button(String(localized: "Replace")) {
-                guard let destinationURL = pendingExportDestinationURL else { return }
-                guard !pendingExportFiles.isEmpty else { return }
-                manager.download(files: pendingExportFiles, destinationURL: destinationURL)
-                pendingExportFiles.removeAll()
-                pendingExportDestinationURL = nil
-            }
-            Button("Cancel", role: .cancel) {
-                pendingExportFiles.removeAll()
-                pendingExportDestinationURL = nil
-            }
-        }
-        .confirmationDialog(
-            deleteDialogTitle,
-            isPresented: $isShowingDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Delete", role: .destructive) {
-                manager.deleteFiles(selectedFiles)
-                selection = []
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This action cannot be undone.")
-        }
-        .alert(String(localized: "Folder Not Found"), isPresented: $isShowingFolderNotFound) {
-            Button(String(localized: "OK"), role: .cancel) {}
-        } message: {
-            Text("The folder does not exist on this device.")
-        }
-        .alert(String(localized: "Go to Folder"), isPresented: $isShowingGoToFolderDialog) {
-            TextField(String(localized: "/path/to/folder"), text: $customFolderPath)
-            Button(String(localized: "Cancel"), role: .cancel) { customFolderPath = "" }
-            Button(String(localized: "Go")) {
-                let path = customFolderPath.trimmingCharacters(in: .whitespaces)
-                if !path.isEmpty {
-                    navigateAndHandleError(to: path)
-                }
-                customFolderPath = ""
-            }
-        } message: {
-            Text(String(localized: "Enter the absolute path on the device."))
-        }
-        .alert(String(localized: "Item Exists"), isPresented: $manager.isShowingNameConflictAlert) {
-            Button(String(localized: "OK"), role: .cancel) {}
-        } message: {
-            Text(String(localized: "A file or folder with the same name already exists."))
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwiftMTPImportAction"))) { notification in
-            if let urls = notification.userInfo?["urls"] as? [URL] {
-                handleImport(urls)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwiftMTPExportAction"))) { notification in
-            if let destinationURL = notification.userInfo?["destinationURL"] as? URL {
-                handleExport(destinationURL: destinationURL, files: selectedFiles)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("SwiftMTPDeleteAction"))) { _ in
-            if !selectedFiles.isEmpty {
-                isShowingDeleteConfirmation = true
-            }
-        }
-        .onReceive(quickActionState.$requests) { _ in
-            // @Published also sends the initial value, covering cold launch.
-            // Defer consumption until after its willSet publication completes.
-            DispatchQueue.main.async { presentNextShareRequest() }
-        }
-        .sheet(item: $activeShareRequest, onDismiss: sharePickerDidDismiss) { request in
-            ShareDestinationPickerView(
-                manager: manager,
-                pendingURLs: request.urls,
-                onConfirm: { _, destinationPath in
-                    pendingShareTransfer = (request, destinationPath)
-                    activeShareRequest = nil
-                },
-                onCancel: {
-                    activeShareRequest = nil
-                }
-            )
-            .interactiveDismissDisabled(true)
-        }
-        .focusedSceneValue(\.isConnected, manager.connectionState.isConnected)
-        .focusedSceneValue(\.canGoBack, manager.canGoBack)
-        .focusedSceneValue(\.isTransferActive, manager.isTransferActive)
-        .focusedSceneValue(\.isSelectedFilesEmpty, selectedFiles.isEmpty)
-        .focusedSceneValue(\.isSingleItemSelected, selectedFiles.count == 1)
-        .focusedSceneValue(\.isSingleFileSelected, selectedFiles.count == 1 && !selectedFiles[0].isDirectory)
-        .focusedSceneValue(\.navigateToPathAction, { manager.navigateToPath($0) })
-        .focusedSceneValue(\.navigateBackAction, { manager.navigateBack() })
-        .focusedSceneValue(\.showFolderPromptAction, { isShowingGoToFolderDialog = true })
-        .focusedSceneValue(\.showDeviceInfoAction, { isShowingDeviceInfo = true })
-        .focusedSceneValue(\.showNewFolderAction, { isShowingNewFolderDialog = true })
-        .focusedSceneValue(\.showRenameAction, {
-            if let first = selectedFiles.first {
-                newFileName = first.name
-                isShowingRenameDialog = true
-            }
-        })
-        .focusedSceneValue(\.showDeleteConfirmationAction, { isShowingDeleteConfirmation = true })
-        .focusedSceneValue(\.connectDeviceAction, { manager.connectDevice() })
-        .focusedSceneValue(\.disconnectDeviceAction, { manager.disconnectDevice(); manager.selectedStorage = nil })
-        .focusedSceneValue(\.openFileAction, {
-            NotificationCenter.default.post(name: NSNotification.Name("SwiftMTPOpenFileAction"), object: nil)
-        })
-        .focusedSceneValue(\.quickLookAction, {
-            NotificationCenter.default.post(name: NSNotification.Name("SwiftMTPToggleQuickLook"), object: nil)
-        })
+    }
+
+    private func connectCurrentDevice() {
+        // Use the effective device ID (could be auto-resolved for nil-deviceId windows)
+        let effectiveId = manager.deviceId
+        guard !effectiveId.isEmpty else { return }
+        coordinator.connectDevice(effectiveId)
+    }
+
+    private func disconnectCurrentDevice() {
+        coordinator.disconnectDevice(manager.deviceId)
+        selection = []
+        searchQuery = ""
+        unfilteredFiles = nil
+    }
+
+    private func postOpenFileAction() {
+        NotificationCenter.default.post(
+            name: NSNotification.Name("SwiftMTPOpenFileAction"), object: nil)
+    }
+
+    private func postQuickLookAction() {
+        NotificationCenter.default.post(
+            name: NSNotification.Name("SwiftMTPToggleQuickLook"), object: nil)
     }
 
     private var contentView: some View {
-        Group {
-            if #available(macOS 13.0, *) {
+        if #available(macOS 13.0, *) {
+            return AnyView(
                 NavigationSplitView {
                     SidebarView(
                         manager: manager,
-                        selectedStorage: $manager.selectedStorage,
+                        selectedStorage: selectedStorageBinding,
                         selectedFavoriteID: $selectedFavoriteID,
                         favoritesManager: favoritesManager,
                         onFavoriteSelected: { item in
                             handleFavoriteTap(item)
-                        }
+                        },
+                        onOpenDeviceSession: openDeviceSession
                     )
                     .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 280)
                 } detail: {
@@ -384,16 +616,19 @@ struct MainView: View {
                             .ignoresSafeArea(.all)
                     }
                 }
-            } else {
+            )
+        } else {
+            return AnyView(
                 NavigationView {
                     SidebarView(
                         manager: manager,
-                        selectedStorage: $manager.selectedStorage,
+                        selectedStorage: selectedStorageBinding,
                         selectedFavoriteID: $selectedFavoriteID,
                         favoritesManager: favoritesManager,
                         onFavoriteSelected: { item in
                             handleFavoriteTap(item)
-                        }
+                        },
+                        onOpenDeviceSession: openDeviceSession
                     )
                     .frame(minWidth: 200, idealWidth: 230, maxWidth: 280)
 
@@ -420,7 +655,7 @@ struct MainView: View {
                             .ignoresSafeArea(.all)
                     }
                 }
-            }
+            )
         }
     }
     
@@ -543,6 +778,9 @@ struct MainView: View {
                         ProgressView(value: stats.overallProgress)
                             .progressViewStyle(.linear)
                             .frame(width: 100)
+//                        Text(stats.elapsedTimeString)
+//                            .font(.system(size: 10, design: .monospaced))
+//                            .foregroundStyle(.secondary)
                         Text(stats.speedString)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -574,7 +812,7 @@ struct MainView: View {
     private var statusText: String {
         if manager.connectionState.device != nil, let warning = manager.capacityWarning { return warning }
         if manager.connectionState.device != nil, let warning = manager.directoryWarning { return warning }
-        if let _ = manager.silentTransferStats {
+        if manager.silentTransferStats != nil {
             return String(localized: "Preparing preview...")
         }
         if manager.isTransferActive {
@@ -583,7 +821,7 @@ struct MainView: View {
             return String(localized: "Transferring…") + " " + filesProgressString
         }
         if manager.isLoading { return String(localized: "Loading…") }
-        if case let .error(message) = manager.connectionState { return message }
+        if case .error(let message) = manager.connectionState { return message }
 
         if !selection.isEmpty {
             let count = selection.count
@@ -621,17 +859,18 @@ struct MainView: View {
                 .help(String(localized: "Toggle Sidebar"))
             }
 
+            // Show connect or disconnect based purely on this window's device state
+            // Use manager.deviceId (which may be auto-resolved) instead of the static deviceId
             if manager.connectionState.isConnected {
                 Button {
-                    manager.disconnectDevice()
-                    manager.selectedStorage = nil
+                    disconnectCurrentDevice()
                 } label: {
                     Label("Disconnect", systemImage: "cable.connector.slash")
                 }
                 .help("Disconnect Device")
-            } else {
+            } else if !manager.deviceId.isEmpty {
                 Button {
-                    manager.connectDevice()
+                    connectCurrentDevice()
                 } label: {
                     Label("Connect Device", systemImage: "cable.connector")
                 }
@@ -738,6 +977,96 @@ struct MainView: View {
         }
     }
 
+    private func resolveSessionManager(using managers: [String: MTPManager]) {
+        let newManager: MTPManager?
+        if let currentBoundId = boundDeviceId {
+            let effectiveBoundId: String
+            if let migratedId = coordinator.migratedDeviceIds[currentBoundId],
+               managers[migratedId] != nil || coordinator.availableDevices.contains(where: { $0.id == migratedId }) {
+                boundDeviceId = migratedId
+                effectiveBoundId = migratedId
+            } else {
+                effectiveBoundId = currentBoundId
+            }
+            newManager = managers[effectiveBoundId]
+        } else if let current = resolvedManager, !current.deviceId.isEmpty {
+            if let live = managers[current.deviceId] {
+                // Keep binding while this device remains managed (including user-initiated Disconnect).
+                newManager = live
+            } else if let migratedId = coordinator.migratedDeviceIds[current.deviceId],
+                      let migrated = managers[migratedId] {
+                // Same physical device re-enumerated under a new productId/deviceId.
+                newManager = migrated
+            } else {
+                // Previously adopted device was physically removed from USB (or switched out of MTP).
+                // Release the stale binding so this window can adopt the next available session cleanly.
+                let autoId = coordinator.nextUnopenedSessionDeviceId()
+                    ?? managers.keys.sorted().first { !coordinator.hasOpenSession(for: $0) }
+                newManager = autoId.flatMap { managers[$0] }
+            }
+        } else {
+            // For nil-deviceId windows, adopt the first available manager
+            // regardless of connection state (including error/connecting).
+            // This ensures error messages are displayed in the initial window.
+            let autoId = coordinator.nextUnopenedSessionDeviceId()
+                ?? managers.keys.sorted().first { !coordinator.hasOpenSession(for: $0) }
+            newManager = autoId.flatMap { managers[$0] }
+        }
+
+        if resolvedManager !== newManager {
+            if let oldManager = resolvedManager, !oldManager.deviceId.isEmpty, oldManager.deviceId != newManager?.deviceId {
+                coordinator.unregisterOpenSession(oldManager.deviceId, window: registeredWindow)
+            }
+            resolvedManager = newManager
+            selection = []
+            searchQuery = ""
+            unfilteredFiles = nil
+            if let newManager, !newManager.deviceId.isEmpty, let window = registeredWindow {
+                coordinator.registerOpenSession(newManager.deviceId, window: window)
+                window.title = newManager.deviceDisplayName
+            } else if let window = registeredWindow {
+                window.title = "SwiftMTP"
+            }
+        }
+        registerCurrentWindowIfNeeded()
+    }
+
+    private func registerCurrentWindowIfNeeded() {
+        DispatchQueue.main.async {
+            guard let window = registeredWindow else { return }
+            let id = manager.deviceId
+            if !id.isEmpty, coordinator.connectedManagers[id] != nil {
+                coordinator.registerOpenSession(id, window: window)
+                window.title = manager.deviceDisplayName
+            } else {
+                coordinator.registerOpenSession("", window: window)
+                window.title = "SwiftMTP"
+            }
+        }
+    }
+
+    private func openDeviceSession(_ deviceId: String) {
+        if coordinator.focusSession(deviceId) { return }
+        guard coordinator.canOpenNewSession(for: deviceId) else { return }
+        AppKitWindowManager.shared.openWindow(
+            for: deviceId,
+            coordinator: coordinator,
+            viewModeSettings: viewModeSettings
+        )
+    }
+
+    private func consumePendingStorageSelectionIfNeeded() {
+        guard !manager.deviceId.isEmpty else { return }
+        guard let storage = coordinator.consumePendingStorageSelection(for: manager.deviceId) else {
+            return
+        }
+        guard manager.selectedStorage?.id != storage.id || manager.currentPath != "/" else {
+            return
+        }
+        selectedFavoriteID = nil
+        manager.selectStorage(storage.id)
+    }
+
     private func handleImport(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         if manager.hasConflictingItems(for: urls) {
@@ -820,6 +1149,28 @@ struct MainView: View {
         case .error:
             // Error is already displayed via aiNLSearch.errorMessage
             break
+        }
+    }
+}
+
+private struct WindowCaptureView: NSViewRepresentable {
+    let onWindowChange: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                onWindowChange(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                onWindowChange(window)
+            }
         }
     }
 }
@@ -1089,6 +1440,11 @@ private struct TransferOverlay: View {
             }
             .foregroundStyle(.secondary)
             .frame(width: 360)
+
+//            if !isPreparing, let stats {
+//                Text(String(localized: "Elapsed: ") + stats.elapsedTimeString)
+//                    .font(.system(size: 10)).foregroundStyle(.secondary)
+//            }
 
             HStack(spacing: 0) {
                 Text(totalSentText)

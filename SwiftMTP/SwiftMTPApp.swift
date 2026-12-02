@@ -30,17 +30,17 @@ final class QuickActionState: ObservableObject {
         requests.append(ShareRequest(urls: files))
     }
 
+    func requeue(_ request: ShareRequest) {
+        requests.insert(request, at: 0)
+    }
+
     func takeNext() -> ShareRequest? {
         guard !requests.isEmpty else { return nil }
         return requests.removeFirst()
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    private var originalNewWindowAction: Selector?
-    private var originalNewWindowTarget: AnyObject?
-    private var originalNewWindowItem: NSMenuItem?
-
+class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
@@ -48,31 +48,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
-
-        // Keep SwiftUI's macOS 12-compatible window creation action, but route
-        // every invocation through the single-main-window coordinator.
-        DispatchQueue.main.async {
-            self.installMainWindowAction()
-        }
-    }
-
-    private func installMainWindowAction() {
-        guard let item = NSApp.mainMenu?.items.compactMap(\.submenu)
-            .flatMap(\.items).first(where: {
-                $0.keyEquivalent.lowercased() == "n" &&
-                $0.keyEquivalentModifierMask.intersection([.command, .shift, .option, .control]) == .command
-            }), let action = item.action else { return }
-
-        originalNewWindowAction = action
-        originalNewWindowTarget = item.target
-        originalNewWindowItem = item.copy() as? NSMenuItem
-        item.target = self
-        item.action = #selector(newWindowAction(_:))
-        WindowManager.shared.installCreateWindowAction { [weak self] in
-            guard let self, let action = self.originalNewWindowAction else { return false }
-            // A nil target is valid: AppKit then searches the responder chain.
-            return NSApp.sendAction(action, to: self.originalNewWindowTarget, from: self.originalNewWindowItem)
-        }
     }
 
     /// Launch Services delivers these URLs with the user's file access grant.
@@ -99,16 +74,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         WindowManager.shared.showMainWindow()
     }
 
-    @objc func newWindowAction(_ sender: Any) {
-        WindowManager.shared.showMainWindow()
-    }
-    
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(newWindowAction(_:)) {
-            return !WindowManager.shared.hasWindowOpen
-        }
-        return true
-    }
 }
 
 @main
@@ -116,10 +81,50 @@ struct SwiftMTPApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     
     init() {
-        NSWindow.allowsAutomaticWindowTabbing = false
+        let coordinator = MultiDeviceCoordinator()
+        let viewModeSettings = ViewModeSettings()
+        _coordinator = StateObject(wrappedValue: coordinator)
+        _viewModeSettings = StateObject(wrappedValue: viewModeSettings)
+        coordinator.viewModeSettings = viewModeSettings
+
+        // Sharing and Dock reopen can need a window before any MainView appears.
+        // Create it through AppKit; the system retains ownership of Cmd-N.
+        WindowManager.shared.installCreateWindowAction {
+            AppKitWindowManager.shared.openWindow(
+                for: nil, coordinator: coordinator, viewModeSettings: viewModeSettings
+            )
+            return true
+        }
     }
 
-    @StateObject private var viewModeSettings = ViewModeSettings()
+    @StateObject private var coordinator: MultiDeviceCoordinator
+    @StateObject private var viewModeSettings: ViewModeSettings
+
+    var body: some Scene {
+        WindowGroup {
+            MainView(deviceId: nil)
+                .environmentObject(viewModeSettings)
+                .environmentObject(coordinator)
+        }
+        // AppDelegate routes shared files through WindowManager, which reuses
+        // an existing MainView and creates one only when none is registered.
+        // Prevent SwiftUI from also creating a scene for the same file event.
+        .handlesExternalEvents(matching: [])
+        .commands {
+            AppMenuCommands(viewModeSettings: viewModeSettings)
+        }
+        //.defaultSize(width: 900, height: 600)
+        
+        Settings {
+            SettingsView()
+        }
+        .handlesExternalEvents(matching: [])
+    }
+}
+
+// Keep focused menu state in Commands so focus updates do not rebuild the app scene.
+private struct AppMenuCommands: Commands {
+    @ObservedObject var viewModeSettings: ViewModeSettings
 
     @FocusedValue(\.isConnected) var isConnected
     @FocusedValue(\.isTransferActive) var isTransferActive
@@ -135,107 +140,97 @@ struct SwiftMTPApp: App {
     @FocusedValue(\.openFileAction) var openFileAction
     @FocusedValue(\.quickLookAction) var quickLookAction
 
-    var body: some Scene {
-        WindowGroup {
-            MainWindowRoot(viewModeSettings: viewModeSettings)
-        }
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button { showNewFolderAction?() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(isConnected != true || isTransferActive == true)
-                Button { openFileAction?() } label: { Label("Open", systemImage: "arrow.up.forward.app") }
-                    .keyboardShortcut("o", modifiers: [.command])
-                    .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
-                Button { showRenameAction?() } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
-                    .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
-                Button { quickLookAction?() } label: { Label("Quick Look", systemImage: "eye") }
-                    .keyboardShortcut("y", modifiers: [.command])
-                    .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
-                Button { showDeleteConfirmationAction?() } label: { Label("Delete", systemImage: "trash") }
-                    .keyboardShortcut(.delete, modifiers: [.command])
-                    .disabled(isConnected != true || isTransferActive == true || isSelectedFilesEmpty == true)
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button { showNewFolderAction?() } label: { Label("New Folder", systemImage: "folder.badge.plus") }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(isConnected != true || isTransferActive == true)
+            Button { openFileAction?() } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+                .keyboardShortcut("o", modifiers: [.command])
+                .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
+            Button { showRenameAction?() } label: { Label("Rename", systemImage: "character.cursor.ibeam") }
+                .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
+            Button { quickLookAction?() } label: { Label("Quick Look", systemImage: "eye") }
+                .keyboardShortcut("y", modifiers: [.command])
+                .disabled(isConnected != true || isTransferActive == true || isSingleItemSelected != true)
+            Button { showDeleteConfirmationAction?() } label: { Label("Delete", systemImage: "trash") }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .disabled(isConnected != true || isTransferActive == true || isSelectedFilesEmpty == true)
+                .labelStyle(.titleAndIcon)
+            
+            Divider()
+            
+            if isConnected == true {
+                Button { disconnectDeviceAction?() } label: { Label("Disconnect Device", systemImage: "cable.connector.slash") }
+                    .keyboardShortcut("e", modifiers: [.command])
+                    .disabled(isTransferActive == true)
                     .labelStyle(.titleAndIcon)
-                
-                Divider()
-                
-                if isConnected == true {
-                    Button { disconnectDeviceAction?() } label: { Label("Disconnect Device", systemImage: "cable.connector.slash") }
-                        .keyboardShortcut("e", modifiers: [.command])
-                        .disabled(isTransferActive == true)
-                        .labelStyle(.titleAndIcon)
-                } else {
-                    Button { connectDeviceAction?() } label: { Label("Connect Device", systemImage: "cable.connector") }
-                        .keyboardShortcut("k", modifiers: [.command])
-                        .disabled(isConnected == true)
-                        .labelStyle(.titleAndIcon)
-                }
-                Button { showDeviceInfoAction?() } label: { Label("Device Info", systemImage: "info.circle") }
-                    .keyboardShortcut("i", modifiers: [.command])
-                    .disabled(isConnected != true || isTransferActive == true)
+            } else {
+                Button { connectDeviceAction?() } label: { Label("Connect Device", systemImage: "cable.connector") }
+                    .keyboardShortcut("k", modifiers: [.command])
+                    .disabled(isConnected == true)
                     .labelStyle(.titleAndIcon)
-                
-                Divider()
-                
-                Button { handleImportAction() } label: { Label("Import", systemImage: "iphone.and.arrow.forward.inward") }
-                    .keyboardShortcut("i", modifiers: [.command, .shift])
-                    .disabled(isConnected != true || isTransferActive == true)
-                    .labelStyle(.titleAndIcon)
-                Button { handleExportAction() } label: { Label("Export", systemImage: "iphone.and.arrow.forward.outward") }
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .disabled(isConnected != true || isTransferActive == true || isSelectedFilesEmpty == true)
-                    .labelStyle(.titleAndIcon)
-                
-                Divider()
-                
-                Button(String(localized: "Export CLI Usage Guide")) {
-                    exportCLIUsageAction()
-                }
-                
-                Button(String(localized: "Clear Preview Cache")) {
-                    clearCacheAction()
-                }
+            }
+            Button { showDeviceInfoAction?() } label: { Label("Device Info", systemImage: "info.circle") }
+                .keyboardShortcut("i", modifiers: [.command])
+                .disabled(isConnected != true || isTransferActive == true)
+                .labelStyle(.titleAndIcon)
+            
+            Divider()
+            
+            Button { handleImportAction() } label: { Label("Import", systemImage: "iphone.and.arrow.forward.inward") }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(isConnected != true || isTransferActive == true)
+                .labelStyle(.titleAndIcon)
+            Button { handleExportAction() } label: { Label("Export", systemImage: "iphone.and.arrow.forward.outward") }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(isConnected != true || isTransferActive == true || isSelectedFilesEmpty == true)
+                .labelStyle(.titleAndIcon)
+            
+            Divider()
+            
+            Button(String(localized: "Export CLI Usage Guide")) {
+                exportCLIUsageAction()
             }
             
-            GoMenuCommands()
-            
-            SidebarCommands()
-
-            CommandGroup(before: .toolbar) {
-                Toggle(isOn: Binding(
-                    get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.icons.rawValue },
-                    set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.icons.rawValue } }
-                )) {
-                    Label(String(localized: "as Icons"), systemImage: "square.grid.2x2")
-                        .labelStyle(.titleAndIcon)
-                }
-                .keyboardShortcut("1", modifiers: .command)
-
-                Toggle(isOn: Binding(
-                    get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.list.rawValue },
-                    set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.list.rawValue } }
-                )) {
-                    Label(String(localized: "as List"), systemImage: "list.bullet")
-                        .labelStyle(.titleAndIcon)
-                }
-                .keyboardShortcut("2", modifiers: .command)
-
-                Toggle(isOn: Binding(
-                    get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.gallery.rawValue },
-                    set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.gallery.rawValue } }
-                )) {
-                    Label(String(localized: "as Gallery"), systemImage: "squares.below.rectangle")
-                        .labelStyle(.titleAndIcon)
-                }
-                .keyboardShortcut("4", modifiers: .command)
-
-                Divider()
+            Button(String(localized: "Clear Preview Cache")) {
+                clearCacheAction()
             }
         }
-        //.defaultSize(width: 900, height: 600)
         
-        Settings {
-            SettingsView()
+        GoMenuCommands()
+        
+        SidebarCommands()
+
+        CommandGroup(before: .toolbar) {
+            Toggle(isOn: Binding(
+                get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.icons.rawValue },
+                set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.icons.rawValue } }
+            )) {
+                Label(String(localized: "as Icons"), systemImage: "square.grid.2x2")
+                    .labelStyle(.titleAndIcon)
+            }
+            .keyboardShortcut("1", modifiers: .command)
+
+            Toggle(isOn: Binding(
+                get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.list.rawValue },
+                set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.list.rawValue } }
+            )) {
+                Label(String(localized: "as List"), systemImage: "list.bullet")
+                    .labelStyle(.titleAndIcon)
+            }
+            .keyboardShortcut("2", modifiers: .command)
+
+            Toggle(isOn: Binding(
+                get: { viewModeSettings.viewModeRaw == FileBrowserViewMode.gallery.rawValue },
+                set: { if $0 { viewModeSettings.viewModeRaw = FileBrowserViewMode.gallery.rawValue } }
+            )) {
+                Label(String(localized: "as Gallery"), systemImage: "squares.below.rectangle")
+                    .labelStyle(.titleAndIcon)
+            }
+            .keyboardShortcut("4", modifiers: .command)
+
+            Divider()
         }
     }
 
@@ -440,62 +435,50 @@ extension FocusedValues {
     }
 }
 
-/// Tracks the main scene's actual window, including hidden/minimized windows.
-/// Settings, panels and sheets never count as a main window.
+/// Registers only MainView windows, including AppKit device tabs. Sharing has
+/// one owner at a time; Settings and sheets can never consume the queue.
 final class WindowManager: ObservableObject {
     static let shared = WindowManager()
-    @Published private(set) var hasWindowOpen = false
-    private weak var mainWindow: NSWindow?
-    private var mainWindowID: UUID?
+    @Published private(set) var shareWindowID: UUID?
+    private var windows: [UUID: NSWindow] = [:]
     private var createWindow: (() -> Bool)?
     private var isCreatingWindow = false
     private var needsMainWindow = false
-    private var closeObserver: NSObjectProtocol?
 
     func installCreateWindowAction(_ action: @escaping () -> Bool) {
         createWindow = action
         if needsMainWindow { showMainWindow() }
     }
 
-    @discardableResult
-    func register(_ window: NSWindow, id: UUID) -> Bool {
-        if let existing = mainWindow, existing !== window {
-            // Also guard restoration or any system action that bypasses Cmd-N.
-            window.close()
-            showMainWindow()
-            return false
-        }
-        guard mainWindow !== window else { return true }
-        mainWindow = window
-        mainWindowID = id
-        hasWindowOpen = true
+    func register(_ window: NSWindow, id: UUID) {
+        windows[id] = window
         isCreatingWindow = false
-        window.tabbingMode = .disallowed
-        window.isRestorable = false
-        closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification, object: window, queue: .main
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.mainWindow = nil
-            self.mainWindowID = nil
-            self.hasWindowOpen = false
-            if let observer = self.closeObserver {
-                NotificationCenter.default.removeObserver(observer)
-                self.closeObserver = nil
-            }
-        }
         if needsMainWindow { showMainWindow() }
-        return true
     }
 
-    func isMainWindow(id: UUID?) -> Bool {
-        id != nil && mainWindow != nil && mainWindowID == id
+    func unregister(id: UUID) {
+        windows.removeValue(forKey: id)
+        if shareWindowID == id { shareWindowID = nil }
+    }
+
+    func isShareWindow(id: UUID) -> Bool {
+        windows[id] != nil && shareWindowID == id
+    }
+
+    func releaseShareWindow(id: UUID) {
+        if shareWindowID == id { shareWindowID = nil }
     }
 
     func showMainWindow() {
         needsMainWindow = true
-        if let window = mainWindow {
+        let preferred = shareWindowID.flatMap { windows[$0] }
+            ?? NSApp.orderedWindows.first { candidate in
+                windows.values.contains { $0 === candidate }
+            }
+            ?? windows.values.first
+        if let window = preferred, let id = windows.first(where: { $0.value === window })?.key {
             needsMainWindow = false
+            if !QuickActionState.shared.requests.isEmpty { shareWindowID = id }
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -504,53 +487,5 @@ final class WindowManager: ObservableObject {
         guard !isCreatingWindow, let createWindow else { return }
         isCreatingWindow = true
         if !createWindow() { isCreatingWindow = false }
-    }
-}
-
-/// Only the main scene installs this view; never infer its window by scanning
-/// NSApp.windows for a visible/key window (a sheet or Settings may be key).
-private struct MainWindowRoot: View {
-    let viewModeSettings: ViewModeSettings
-    @State private var windowID = UUID()
-    @State private var isMainWindow = false
-
-    var body: some View {
-        Group {
-            if isMainWindow {
-                MainView(mainWindowID: windowID).environmentObject(viewModeSettings)
-            } else {
-                Color.clear
-            }
-        }
-        .background(MainWindowReader(id: windowID) { isMainWindow = true })
-    }
-}
-
-private struct MainWindowReader: NSViewRepresentable {
-    let id: UUID
-    let onRegister: () -> Void
-
-    func makeNSView(context: Context) -> NSView {
-        let view = ReaderView()
-        view.id = id
-        view.onRegister = onRegister
-        return view
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class ReaderView: NSView {
-        var id = UUID()
-        var onRegister: (() -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window === window else { return }
-                if WindowManager.shared.register(window, id: self.id) {
-                    self.onRegister?()
-                }
-            }
-        }
     }
 }

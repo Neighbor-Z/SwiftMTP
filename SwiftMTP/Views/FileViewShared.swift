@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
@@ -451,8 +452,44 @@ enum PasteboardHelper {
 
 // MARK: - File Promise Helpers
 
+final class MTPFilePromise: NSObject {
+    let file: MTPFile
+    let batch: MTPFilePromiseBatch
+    init(file: MTPFile, batch: MTPFilePromiseBatch) { self.file = file; self.batch = batch }
+}
+
+/// One batch per drag, retained by its providers. Main-queue callbacks never block
+/// waiting for the transfer or for the user's preflight decision on another device.
+final class MTPFilePromiseBatch {
+    var files: [MTPFile] = []
+    private var started = false
+    private var result: Result<Void, Error>?
+    private var completions: [(Error?) -> Void] = []
+
+    func write(to destination: URL, manager: MTPManager, completion: @escaping (Error?) -> Void) {
+        precondition(Thread.isMainThread)
+        if let result { completion(tryError(result)); return }
+        completions.append(completion)
+        guard !started else { return }
+        started = true
+        manager.downloadPromiseBatch(files: files, to: destination) { error in
+            self.result = error.map { .failure($0) } ?? .success(())
+            let callbacks = self.completions
+            self.completions = []
+            callbacks.forEach { $0(error) }
+        }
+    }
+
+    private func tryError(_ result: Result<Void, Error>) -> Error? {
+        if case .failure(let error) = result { return error }
+        return nil
+    }
+}
+
+
 enum FilePromiseHelper {
     static func promiseFile(for provider: NSFilePromiseProvider, in files: [MTPFile]) -> MTPFile? {
+        if let promise = provider.userInfo as? MTPFilePromise { return promise.file }
         guard let fileID = provider.userInfo as? NSString else { return nil }
         return files.first { $0.id == fileID as String }
     }
@@ -469,8 +506,7 @@ enum FilePromiseHelper {
 // MARK: - Open File From Cache
 
 func openMTPFileFromCacheOrDownload(_ file: MTPFile, using manager: MTPManager) {
-    let tempDir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("SwiftMTP_QuickLook", isDirectory: true)
+    let tempDir = mtpPreviewDirectory(for: file, manager: manager)
     let cachedURL = tempDir.appendingPathComponent(file.name)
 
     let fm = FileManager.default
@@ -568,7 +604,7 @@ final class QuickLookHelper {
     }
 
     func preparePreviewItem(for file: MTPFile, using manager: MTPManager) -> URL? {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftMTP_QuickLook", isDirectory: true)
+        let tempDir = mtpPreviewDirectory(for: file, manager: manager)
         do {
             if !FileManager.default.fileExists(atPath: tempDir.path) {
                 try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -733,4 +769,14 @@ final class QuickLookHelper {
             currentQLFile = nil
         }
     }
+}
+
+/// A device-local object handle or filename alone is not a cache identity.
+func mtpPreviewDirectory(for file: MTPFile, manager: MTPManager) -> URL {
+    let identity = [manager.deviceId, manager.selectedStorage?.id ?? "", file.id, file.path,
+                    String(file.dateModified.timeIntervalSince1970), String(file.size), String(file.sizeKnown)]
+    let encoded = (try? JSONEncoder().encode(identity)) ?? Data()
+    let key = SHA256.hash(data: encoded).map { String(format: "%02x", $0) }.joined()
+    return FileManager.default.temporaryDirectory.appendingPathComponent("SwiftMTP_QuickLook", isDirectory: true)
+        .appendingPathComponent(key, isDirectory: true)
 }

@@ -2,25 +2,105 @@ import Foundation
 import IOKit
 import IOKit.usb
 
-/// Monitors USB device insertion and removal events using IOKit.
-/// Provides callbacks for when USB devices are attached or detached,
-/// including USB protocol version detection (USB 2.0/3.0/3.1/3.2).
+/// Structured USB state change event emitted by `USBMonitor`.
+struct USBEvent {
+    enum Kind: String {
+        case deviceAttached
+        case deviceDetached
+        case interfaceAttached
+        case interfaceDetached
+        case deviceChanged
+    }
+
+    let kind: Kind
+    let vendorId: UInt16?
+    let productId: UInt16?
+    let serialNumber: String?
+    let locationId: UInt32?
+    let interfaceClass: UInt8?
+    let deviceName: String?
+
+    /// Matches `MTPDeviceInfo.id` ("vendorId|productId|serialNumber") when VID/PID are known.
+    var deviceId: String? {
+        guard let vendorId, let productId else { return nil }
+        return "\(vendorId)|\(productId)|\(serialNumber ?? "")"
+    }
+
+    var isAttached: Bool {
+        kind == .deviceAttached || kind == .interfaceAttached
+    }
+
+    var isDetachOrChange: Bool {
+        switch kind {
+        case .deviceDetached, .interfaceDetached, .deviceChanged:
+            return true
+        case .deviceAttached, .interfaceAttached:
+            return false
+        }
+    }
+}
+
+/// Monitors USB device and interface insertion, removal, and reconfiguration events using IOKit.
+/// Also provides USB protocol version detection (USB 2.0/3.0/3.1/3.2).
 class USBMonitor {
     
     // MARK: - Closure Types
-    typealias USBEventCallback = (_ attached: Bool) -> Void
-    
+    typealias USBEventCallback = (_ event: USBEvent) -> Void
+
+    // MARK: - Internal Tracking Types
+    private struct CachedUSBEntry {
+        let vendorId: UInt16?
+        let productId: UInt16?
+        let serialNumber: String?
+        let locationId: UInt32?
+        let interfaceClass: UInt8?
+        let deviceName: String?
+    }
+
+    private final class InterestContext {
+        weak var monitor: USBMonitor?
+        let entryId: UInt64
+        let info: CachedUSBEntry
+
+        init(monitor: USBMonitor, entryId: UInt64, info: CachedUSBEntry) {
+            self.monitor = monitor
+            self.entryId = entryId
+            self.info = info
+        }
+    }
+
+    private struct InterestRegistration {
+        let notification: io_object_t
+        let context: InterestContext
+    }
+
+    // IOKit USB bus/reconfiguration message constants (from IOKit/usb/USB.h & IOUSBHostFamilyDefinitions.h)
+    private static let msgServiceIsTerminated: UInt32 = 0xe000_0010
+    private static let msgUSBPortHasBeenReset: UInt32 = 0xe000_400a
+    private static let msgUSBCompositeDriverReconfigured: UInt32 = 0xe000_4011
+    private static let msgUSBConfigurationSetLegacy: UInt32 = 0xe000_4022
+    private static let msgUSBHostConfigurationSet: UInt32 = 0xe000_5000
+    private static let appleVendorID: UInt16 = 0x05ac // 1452
+
     // MARK: - Properties
     private var notificationPort: IONotificationPortRef?
     private var matchedIterator: io_iterator_t = IO_OBJECT_NULL
     private var terminatedIterator: io_iterator_t = IO_OBJECT_NULL
+    private var interfaceMatchedIterator: io_iterator_t = IO_OBJECT_NULL
+    private var interfaceTerminatedIterator: io_iterator_t = IO_OBJECT_NULL
     private var runLoopSource: CFRunLoopSource?
     private var eventCallback: USBEventCallback?
     private var isMonitoring = false
     private let monitoredServiceClass = "IOUSBHostDevice"
-    
+    private let monitoredInterfaceClass = "IOUSBHostInterface"
+
+    /// Cached metadata keyed by IORegistryEntryID so termination events retain VID/PID/Serial
+    /// even after the kernel unlinks the entry from `kIOServicePlane`.
+    private var trackedEntries: [UInt64: CachedUSBEntry] = [:]
+    private var deviceInterestRegistrations: [UInt64: InterestRegistration] = [:]
+
     // MARK: - Initialization
-    init(eventCallback: @escaping USBEventCallback) {
+    init(eventCallback: USBEventCallback? = nil) {
         self.eventCallback = eventCallback
     }
     
@@ -30,7 +110,7 @@ class USBMonitor {
     
     // MARK: - Public Methods
     
-    /// Starts monitoring USB device insertions and removals.
+    /// Starts monitoring USB device and interface attach/detach/reconfiguration events.
     func startMonitoring() {
         guard !isMonitoring else { return }
         
@@ -41,19 +121,17 @@ class USBMonitor {
         }
         self.notificationPort = port
         
-        // Add to run loop
+        // Add to main run loop
         let source = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         self.runLoopSource = source
         
-        // Create dictionary for USB device matching
+        // 1. Device attachment notifications (IOUSBHostDevice)
         guard let matchingDict = IOServiceMatching(monitoredServiceClass) else {
-            print("USBMonitor: Failed to create matching dictionary")
-            stopMonitoring()
+            print("USBMonitor: Failed to create device matching dictionary")
+            cleanupNotifications()
             return
         }
-        
-        // Register for device attachment notifications
         let attachStatus = IOServiceAddMatchingNotification(
             port,
             kIOMatchedNotification,
@@ -65,24 +143,19 @@ class USBMonitor {
             Unmanaged.passUnretained(self).toOpaque(),
             &matchedIterator
         )
-        
         if attachStatus != KERN_SUCCESS {
-            print("USBMonitor: Failed to register attachment notification")
-            stopMonitoring()
+            print("USBMonitor: Failed to register device attachment notification")
+            cleanupNotifications()
             return
         }
-        
-        // Consume any existing iterators
-        while IOIteratorNext(matchedIterator) != IO_OBJECT_NULL {}
-        
-        // Create dictionary for termination notifications
+        drainInitialIterator(matchedIterator, isDevice: true, registerInterest: true)
+
+        // 2. Device termination notifications (IOUSBHostDevice)
         guard let terminatedDict = IOServiceMatching(monitoredServiceClass) else {
-            print("USBMonitor: Failed to create termination matching dictionary")
-            stopMonitoring()
+            print("USBMonitor: Failed to create device termination dictionary")
+            cleanupNotifications()
             return
         }
-        
-        // Register for device termination notifications
         let terminateStatus = IOServiceAddMatchingNotification(
             port,
             kIOTerminatedNotification,
@@ -94,31 +167,81 @@ class USBMonitor {
             Unmanaged.passUnretained(self).toOpaque(),
             &terminatedIterator
         )
-        
         if terminateStatus != KERN_SUCCESS {
-            print("USBMonitor: Failed to register termination notification")
-            stopMonitoring()
+            print("USBMonitor: Failed to register device termination notification")
+            cleanupNotifications()
             return
         }
-        
-        // Consume any existing iterators
-        while IOIteratorNext(terminatedIterator) != IO_OBJECT_NULL {}
-        
+        drainAndReleaseIterator(terminatedIterator)
+
+        // 3. Interface attachment notifications (IOUSBHostInterface)
+        // Captures USB mode switches (Charging <-> MTP <-> PTP <-> ADB) where
+        // the parent IOUSBHostDevice stays alive and only child interfaces change.
+        if let ifaceMatchDict = IOServiceMatching(monitoredInterfaceClass) {
+            let status = IOServiceAddMatchingNotification(
+                port,
+                kIOMatchedNotification,
+                ifaceMatchDict as CFDictionary,
+                { (refcon, iterator) in
+                    let monitor = Unmanaged<USBMonitor>.fromOpaque(refcon!).takeUnretainedValue()
+                    monitor.handleInterfaceAttached(iterator: iterator)
+                },
+                Unmanaged.passUnretained(self).toOpaque(),
+                &interfaceMatchedIterator
+            )
+            if status == KERN_SUCCESS {
+                drainInitialIterator(interfaceMatchedIterator, isDevice: false, registerInterest: false)
+            } else {
+                print("USBMonitor: Warning - failed to register interface attachment notification")
+            }
+        }
+
+        // 4. Interface termination notifications (IOUSBHostInterface)
+        if let ifaceTermDict = IOServiceMatching(monitoredInterfaceClass) {
+            let status = IOServiceAddMatchingNotification(
+                port,
+                kIOTerminatedNotification,
+                ifaceTermDict as CFDictionary,
+                { (refcon, iterator) in
+                    let monitor = Unmanaged<USBMonitor>.fromOpaque(refcon!).takeUnretainedValue()
+                    monitor.handleInterfaceDetached(iterator: iterator)
+                },
+                Unmanaged.passUnretained(self).toOpaque(),
+                &interfaceTerminatedIterator
+            )
+            if status == KERN_SUCCESS {
+                drainAndReleaseIterator(interfaceTerminatedIterator)
+            } else {
+                print("USBMonitor: Warning - failed to register interface termination notification")
+            }
+        }
+
         isMonitoring = true
-        print("USBMonitor: Started monitoring")
+        print("USBMonitor: Started monitoring (IOUSBHostDevice + IOUSBHostInterface + GeneralInterest)")
     }
     
     /// Stops monitoring USB device events.
     func stopMonitoring() {
         guard isMonitoring else { return }
-        
-        // Remove run loop source
+        cleanupNotifications()
+        isMonitoring = false
+        print("USBMonitor: Stopped monitoring")
+    }
+
+    private func cleanupNotifications() {
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             self.runLoopSource = nil
         }
-        
-        // Clean up iterators
+
+        for (_, registration) in deviceInterestRegistrations {
+            if registration.notification != IO_OBJECT_NULL {
+                IOObjectRelease(registration.notification)
+            }
+        }
+        deviceInterestRegistrations.removeAll()
+        trackedEntries.removeAll()
+
         if matchedIterator != IO_OBJECT_NULL {
             IOObjectRelease(matchedIterator)
             matchedIterator = IO_OBJECT_NULL
@@ -129,34 +252,71 @@ class USBMonitor {
             terminatedIterator = IO_OBJECT_NULL
         }
         
-        // Destroy notification port
+        if interfaceMatchedIterator != IO_OBJECT_NULL {
+            IOObjectRelease(interfaceMatchedIterator)
+            interfaceMatchedIterator = IO_OBJECT_NULL
+        }
+        if interfaceTerminatedIterator != IO_OBJECT_NULL {
+            IOObjectRelease(interfaceTerminatedIterator)
+            interfaceTerminatedIterator = IO_OBJECT_NULL
+        }
+
         if let port = notificationPort {
             IONotificationPortDestroy(port)
             self.notificationPort = nil
         }
-        
-        isMonitoring = false
-        print("USBMonitor: Stopped monitoring")
     }
-    
-    // MARK: - Private Methods
-    
+
+    // MARK: - Private Event Handlers
+
+    private func drainInitialIterator(_ iterator: io_iterator_t, isDevice: Bool, registerInterest: Bool) {
+        var entry = IOIteratorNext(iterator)
+        while entry != IO_OBJECT_NULL {
+            defer {
+                IOObjectRelease(entry)
+                entry = IOIteratorNext(iterator)
+            }
+            let info = readEntryInfo(entry, includeParentLookup: !isDevice)
+            if let entryId = registryEntryID(entry) {
+                trackedEntries[entryId] = info
+                if registerInterest {
+                    registerGeneralInterest(for: entry, entryId: entryId, info: info)
+                }
+            }
+        }
+    }
+
+    private func drainAndReleaseIterator(_ iterator: io_iterator_t) {
+        var entry = IOIteratorNext(iterator)
+        while entry != IO_OBJECT_NULL {
+            IOObjectRelease(entry)
+            entry = IOIteratorNext(iterator)
+        }
+    }
+
     /// Handles device attachment notification
     private func handleDeviceAttached(iterator: io_iterator_t) {
         var device = IOIteratorNext(iterator)
         while device != IO_OBJECT_NULL {
-            defer { 
+            defer {
                 IOObjectRelease(device)
                 device = IOIteratorNext(iterator)
             }
-            
-            if let deviceName = getDeviceName(device) {
-                print("USBMonitor: Device attached - \(deviceName)")
+
+            let info = readEntryInfo(device, includeParentLookup: false)
+            if let entryId = registryEntryID(device) {
+                trackedEntries[entryId] = info
+                registerGeneralInterest(for: device, entryId: entryId, info: info)
             }
-            
-            DispatchQueue.main.async { [weak self] in
-                self?.eventCallback?(true)
+
+            // Skip built-in Apple USB peripherals/hubs to avoid unnecessary rescans.
+            if info.vendorId == Self.appleVendorID { continue }
+
+            if let name = info.deviceName {
+                print("USBMonitor: Device attached - \(name) (vid=\(info.vendorId.map(String.init) ?? "?"), pid=\(info.productId.map(String.init) ?? "?"))")
             }
+
+            emitEvent(makeEvent(kind: .deviceAttached, info: info))
         }
     }
     
@@ -164,21 +324,207 @@ class USBMonitor {
     private func handleDeviceDetached(iterator: io_iterator_t) {
         var device = IOIteratorNext(iterator)
         while device != IO_OBJECT_NULL {
-            defer { 
+            defer {
                 IOObjectRelease(device)
                 device = IOIteratorNext(iterator)
             }
-            
-            if let deviceName = getDeviceName(device) {
-                print("USBMonitor: Device detached - \(deviceName)")
+
+            let entryId = registryEntryID(device)
+            let cached = entryId.flatMap { trackedEntries.removeValue(forKey: $0) }
+            if let entryId {
+                unregisterGeneralInterest(for: entryId)
             }
-            
-            DispatchQueue.main.async { [weak self] in
-                self?.eventCallback?(false)
+            let info = mergeEntryInfo(primary: readEntryInfo(device, includeParentLookup: false), fallback: cached)
+
+            if info.vendorId == Self.appleVendorID { continue }
+
+            if let name = info.deviceName {
+                print("USBMonitor: Device detached - \(name) (vid=\(info.vendorId.map(String.init) ?? "?"), pid=\(info.productId.map(String.init) ?? "?"))")
             }
+
+            emitEvent(makeEvent(kind: .deviceDetached, info: info))
         }
     }
-    
+
+    /// Handles USB interface attachment notification
+    private func handleInterfaceAttached(iterator: io_iterator_t) {
+        var iface = IOIteratorNext(iterator)
+        while iface != IO_OBJECT_NULL {
+            defer {
+                IOObjectRelease(iface)
+                iface = IOIteratorNext(iterator)
+            }
+
+            let info = readEntryInfo(iface, includeParentLookup: true)
+            if let entryId = registryEntryID(iface) {
+                trackedEntries[entryId] = info
+            }
+
+            if info.vendorId == Self.appleVendorID { continue }
+
+            print("USBMonitor: Interface attached - \(info.deviceName ?? "unknown") (vid=\(info.vendorId.map(String.init) ?? "?"), pid=\(info.productId.map(String.init) ?? "?"), class=\(info.interfaceClass.map(String.init) ?? "?"))")
+            emitEvent(makeEvent(kind: .interfaceAttached, info: info))
+        }
+    }
+
+    /// Handles USB interface termination notification
+    private func handleInterfaceDetached(iterator: io_iterator_t) {
+        var iface = IOIteratorNext(iterator)
+        while iface != IO_OBJECT_NULL {
+            defer {
+                IOObjectRelease(iface)
+                iface = IOIteratorNext(iterator)
+            }
+
+            let entryId = registryEntryID(iface)
+            let cached = entryId.flatMap { trackedEntries.removeValue(forKey: $0) }
+            let info = mergeEntryInfo(primary: readEntryInfo(iface, includeParentLookup: true), fallback: cached)
+
+            if info.vendorId == Self.appleVendorID { continue }
+
+            print("USBMonitor: Interface detached - \(info.deviceName ?? "unknown") (vid=\(info.vendorId.map(String.init) ?? "?"), pid=\(info.productId.map(String.init) ?? "?"), class=\(info.interfaceClass.map(String.init) ?? "?"))")
+            emitEvent(makeEvent(kind: .interfaceDetached, info: info))
+        }
+    }
+
+    /// Registers `kIOGeneralInterest` on external USB devices to catch USB port resets and reconfigurations.
+    private func registerGeneralInterest(for device: io_object_t, entryId: UInt64, info: CachedUSBEntry) {
+        guard let port = notificationPort else { return }
+        guard info.vendorId != Self.appleVendorID else { return }
+        guard deviceInterestRegistrations[entryId] == nil else { return }
+
+        let context = InterestContext(monitor: self, entryId: entryId, info: info)
+        var notification: io_object_t = IO_OBJECT_NULL
+        let status = IOServiceAddInterestNotification(
+            port,
+            device,
+            kIOGeneralInterest,
+            { (refcon, _, messageType, _) in
+                guard let refcon else { return }
+                let ctx = Unmanaged<InterestContext>.fromOpaque(refcon).takeUnretainedValue()
+                ctx.monitor?.handleDeviceInterestMessage(
+                    messageType: UInt32(bitPattern: Int32(bitPattern: messageType)),
+                    context: ctx
+                )
+            },
+            Unmanaged.passUnretained(context).toOpaque(),
+            &notification
+        )
+
+        if status == KERN_SUCCESS, notification != IO_OBJECT_NULL {
+            deviceInterestRegistrations[entryId] = InterestRegistration(notification: notification, context: context)
+        }
+    }
+
+    private func unregisterGeneralInterest(for entryId: UInt64) {
+        guard let reg = deviceInterestRegistrations.removeValue(forKey: entryId) else { return }
+        if reg.notification != IO_OBJECT_NULL {
+            IOObjectRelease(reg.notification)
+        }
+    }
+
+    private func handleDeviceInterestMessage(messageType: UInt32, context: InterestContext) {
+        switch messageType {
+        case Self.msgServiceIsTerminated:
+            unregisterGeneralInterest(for: context.entryId)
+        case Self.msgUSBPortHasBeenReset,
+             Self.msgUSBCompositeDriverReconfigured,
+             Self.msgUSBConfigurationSetLegacy,
+             Self.msgUSBHostConfigurationSet:
+            print("USBMonitor: Device USB state changed (msg=0x\(String(messageType, radix: 16)), vid=\(context.info.vendorId.map(String.init) ?? "?"), pid=\(context.info.productId.map(String.init) ?? "?"))")
+            emitEvent(makeEvent(kind: .deviceChanged, info: context.info))
+        default:
+            break
+        }
+    }
+
+    private func emitEvent(_ event: USBEvent) {
+        DispatchQueue.main.async { [weak self] in
+            self?.eventCallback?(event)
+        }
+    }
+
+    private func makeEvent(kind: USBEvent.Kind, info: CachedUSBEntry) -> USBEvent {
+        USBEvent(
+            kind: kind,
+            vendorId: info.vendorId,
+            productId: info.productId,
+            serialNumber: info.serialNumber,
+            locationId: info.locationId,
+            interfaceClass: info.interfaceClass,
+            deviceName: info.deviceName
+        )
+    }
+
+    private func registryEntryID(_ entry: io_object_t) -> UInt64? {
+        var entryID: UInt64 = 0
+        let status = IORegistryEntryGetRegistryEntryID(entry, &entryID)
+        return status == KERN_SUCCESS ? entryID : nil
+    }
+
+    private func readEntryInfo(_ entry: io_object_t, includeParentLookup: Bool) -> CachedUSBEntry {
+        var vendorId = numericProperty(from: entry, keys: ["idVendor"]).flatMap { UInt16(exactly: $0) }
+        var productId = numericProperty(from: entry, keys: ["idProduct"]).flatMap { UInt16(exactly: $0) }
+        var serialNumber = stringProperty(from: entry, keys: ["USB Serial Number", "kUSBSerialNumberString"])
+        var locationId = numericProperty(from: entry, keys: ["locationID"]).map { UInt32(truncatingIfNeeded: $0) }
+        let interfaceClass = numericProperty(from: entry, keys: ["bInterfaceClass"]).flatMap { UInt8(exactly: $0) }
+        var deviceName = stringProperty(from: entry, keys: ["USB Product Name", "kUSBProductString"]) ?? getDeviceName(entry)
+
+        if includeParentLookup && (vendorId == nil || productId == nil || serialNumber == nil || locationId == nil) {
+            var current = entry
+            var ownedParents: [io_object_t] = []
+            defer {
+                for parent in ownedParents { IOObjectRelease(parent) }
+            }
+            for _ in 0..<2 {
+                guard let parent = getParentEntry(current) else { break }
+                ownedParents.append(parent)
+                if vendorId == nil {
+                    vendorId = numericProperty(from: parent, keys: ["idVendor"]).flatMap { UInt16(exactly: $0) }
+                }
+                if productId == nil {
+                    productId = numericProperty(from: parent, keys: ["idProduct"]).flatMap { UInt16(exactly: $0) }
+                }
+                if serialNumber == nil {
+                    serialNumber = stringProperty(from: parent, keys: ["USB Serial Number", "kUSBSerialNumberString"])
+                }
+                if locationId == nil {
+                    locationId = numericProperty(from: parent, keys: ["locationID"]).map { UInt32(truncatingIfNeeded: $0) }
+                }
+                if deviceName == nil || deviceName == getDeviceName(entry) {
+                    if let parentName = stringProperty(from: parent, keys: ["USB Product Name", "kUSBProductString"]) ?? getDeviceName(parent) {
+                        deviceName = parentName
+                    }
+                }
+                if vendorId != nil && productId != nil && serialNumber != nil && locationId != nil {
+                    break
+                }
+                current = parent
+            }
+        }
+
+        return CachedUSBEntry(
+            vendorId: vendorId,
+            productId: productId,
+            serialNumber: serialNumber,
+            locationId: locationId,
+            interfaceClass: interfaceClass,
+            deviceName: deviceName
+        )
+    }
+
+    private func mergeEntryInfo(primary: CachedUSBEntry, fallback: CachedUSBEntry?) -> CachedUSBEntry {
+        guard let fallback else { return primary }
+        return CachedUSBEntry(
+            vendorId: primary.vendorId ?? fallback.vendorId,
+            productId: primary.productId ?? fallback.productId,
+            serialNumber: primary.serialNumber ?? fallback.serialNumber,
+            locationId: primary.locationId ?? fallback.locationId,
+            interfaceClass: primary.interfaceClass ?? fallback.interfaceClass,
+            deviceName: primary.deviceName ?? fallback.deviceName
+        )
+    }
+
     /// Gets the device name from IOKit device object
     private func getDeviceName(_ device: io_object_t) -> String? {
         var name = [CChar](repeating: 0, count: 128)

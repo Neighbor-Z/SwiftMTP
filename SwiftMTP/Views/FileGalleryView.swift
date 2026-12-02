@@ -67,8 +67,7 @@ struct FileGalleryView: View {
         guard !inlinePreviewLoading else { return }
         guard inlinePreviewFileID != file.id || inlinePreviewURL == nil else { return }
 
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SwiftMTP_QuickLook", isDirectory: true)
+        let tempDir = mtpPreviewDirectory(for: file, manager: manager)
         let destURL = tempDir.appendingPathComponent(file.name)
 
         // Already cached with real content?
@@ -435,20 +434,11 @@ private struct GalleryFilmstripRepresentable: NSViewRepresentable {
         private var isSyncingSelection = false
         
         // Batch promise drag state
-        private var promiseDragFiles: [MTPFile] = []
-        private var promiseBatchStarted = false
-        private var promiseBatchError: Error? = nil
-        private var promiseBatchSemaphore = DispatchSemaphore(value: 0)
+        private var promiseBatch = MTPFilePromiseBatch()
         
         // Quick Look
         let qlHelper = QuickLookHelper()
         
-        private static let sharedPromiseQueue: OperationQueue = {
-            let queue = OperationQueue()
-            queue.maxConcurrentOperationCount = 1
-            queue.qualityOfService = .utility
-            return queue
-        }()
 
         private lazy var dateFormatter: DateFormatter = {
             let formatter = DateFormatter()
@@ -551,18 +541,16 @@ private struct GalleryFilmstripRepresentable: NSViewRepresentable {
             let file = parent.files[indexPath.item]
             let type: UTType = file.isDirectory ? .folder : (UTType(filenameExtension: file.extension_) ?? .data)
             let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
-            provider.userInfo = file.id as NSString
+            provider.userInfo = MTPFilePromise(file: file, batch: promiseBatch)
             return provider
         }
 
         func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
-            promiseDragFiles = indexPaths.sorted().compactMap { idx -> MTPFile? in
+            promiseBatch.files = indexPaths.sorted().compactMap { idx -> MTPFile? in
                 guard idx.item >= 0, idx.item < parent.files.count else { return nil }
                 return parent.files[idx.item]
             }
-            promiseBatchStarted = false
-            promiseBatchError = nil
-            promiseBatchSemaphore = DispatchSemaphore(value: 0)
+            promiseBatch = MTPFilePromiseBatch()
         }
 
         func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
@@ -570,27 +558,17 @@ private struct GalleryFilmstripRepresentable: NSViewRepresentable {
         }
 
         func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-            let destination = FilePromiseHelper.normalizedPromiseDestination(url)
-            
-            if !promiseBatchStarted {
-                // First promise: trigger batch download of ALL dragged files
-                promiseBatchStarted = true
-                parent.manager.downloadPromiseBatch(files: promiseDragFiles, to: destination) { [weak self] error in
-                    self?.promiseBatchError = error
-                    self?.promiseBatchSemaphore.signal()
-                }
-                // Block on sharedPromiseQueue (NOT main thread) until batch completes
-                promiseBatchSemaphore.wait()
-                completionHandler(promiseBatchError)
-            } else {
-                // Subsequent promises: batch already completed (serial queue),
-                // file is already at destination. Return immediately.
-                completionHandler(promiseBatchError)
+            guard let promise = filePromiseProvider.userInfo as? MTPFilePromise else {
+                completionHandler(NSError(domain: "MTPManager.Transfer", code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing file promise batch."]))
+                return
             }
+            promise.batch.write(to: FilePromiseHelper.normalizedPromiseDestination(url),
+                                manager: parent.manager, completion: completionHandler)
         }
 
         func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-            Self.sharedPromiseQueue
+            OperationQueue.main
         }
 
         // MARK: - Drag-in (external file URLs)

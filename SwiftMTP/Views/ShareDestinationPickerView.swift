@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 /// Reuses MTPManager's existing `loadFiles` for directory browsing and `upload` for transfers.
 struct ShareDestinationPickerView: View {
     @ObservedObject var manager: MTPManager
+    var availableDevices: [MTPDeviceInfo] = []
+    var onSelectDevice: (String) -> Void = { _ in }
     let pendingURLs: [URL]
     let onConfirm: (_ urls: [URL], _ destinationPath: String) -> Void
     let onCancel: () -> Void
@@ -24,12 +26,14 @@ struct ShareDestinationPickerView: View {
     @State private var hasInitiallyLoaded = false
     /// Saves the main view's navigation state so we can restore it on dismiss.
     @State private var savedNavigationStack: [String] = []
+    @State private var savedStorage: MTPStorage?
+    @State private var hasRestoredState = false
     
     @State private var activeColumnIndex: Int = 0
     @FocusState private var isBrowserFocused: Bool
     
     private var isDeviceReady: Bool {
-        manager.connectionState.isConnected && manager.selectedStorage != nil
+        manager.connectionState.isConnected && manager.selectedStorage != nil && !manager.isTransferBusy
     }
     
     var body: some View {
@@ -39,14 +43,14 @@ struct ShareDestinationPickerView: View {
             
             Divider()
             
+            // Device selection remains available while the selected device is
+            // disconnected or busy, so another session can be chosen.
+            deviceStorageSection
+            Divider()
+
             if !isDeviceReady {
                 waitingForDeviceView
             } else {
-                // Device & Storage selection
-                deviceStorageSection
-                
-                Divider()
-                
                 // Column-style directory browser
                 columnBrowserSection
                 
@@ -65,20 +69,25 @@ struct ShareDestinationPickerView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             savedNavigationStack = manager.navigationStack
-            if isDeviceReady && !hasInitiallyLoaded {
-                initializeRootColumn()
-            }
+            savedStorage = manager.selectedStorage
+            initializeIfReady()
         }
-        .onChange(of: isDeviceReady) { _ in
-            resetColumns()
-            hasInitiallyLoaded = false
-            // A new connection owns a new navigation context. Never restore
-            // a directory from the previous device when dismissing the sheet.
-            savedNavigationStack = ["/"]
-            if isDeviceReady {
-                // MTPManager already starts the initial walk on connection.
-                initializeRootColumn()
+        .onDisappear {
+            // Also restore when switching to another per-device manager.
+            if !hasRestoredState { restoreMainViewState() }
+        }
+        .onChange(of: isDeviceReady) { _ in initializeIfReady() }
+        .onChange(of: manager.selectedStorage?.id) { newStorage in
+            guard newStorage != nil, isDeviceReady else { return }
+            guard hasInitiallyLoaded else {
+                initializeIfReady()
+                return
             }
+            columnDirectories = []
+            columnSelections = []
+            selectedPath = "/"
+            pendingColumnLoad = nil
+            loadColumn(path: "/", forColumnIndex: 0)
         }
         // === Dual observation to capture walk results robustly ===
         // 1) When files change (successful walk with new data)
@@ -88,11 +97,8 @@ struct ShareDestinationPickerView: View {
         // 2) When loading finishes (covers error paths and same-data walks)
         .onChange(of: manager.isLoading) { isLoading in
             if !isLoading {
-                if isDeviceReady && !hasInitiallyLoaded {
-                    initializeRootColumn()
-                } else {
-                    captureWalkResultIfPending()
-                }
+                captureWalkResultIfPending()
+                initializeIfReady()
             }
         }
     }
@@ -104,7 +110,7 @@ struct ShareDestinationPickerView: View {
     private func captureWalkResultIfPending() {
         guard let columnIndex = pendingColumnLoad else { return }
         // Don't capture while still loading — wait for the walk to fully complete.
-        guard isDeviceReady, hasInitiallyLoaded, !manager.isLoading else { return }
+        guard !manager.isLoading else { return }
         
         let loadedFiles = manager.sortedFiles
         pendingColumnLoad = nil
@@ -119,24 +125,26 @@ struct ShareDestinationPickerView: View {
     
     // MARK: - Initialization
     
-    private func resetColumns() {
-        columnDirectories = []
-        columnSelections = []
-        selectedPath = "/"
-        activeColumnIndex = 0
-        pendingColumnLoad = nil
+    /// Populates the first column of the browser.
+    /// Strategy: always try to reuse existing data first; only walk as last resort.
+    private func initializeIfReady() {
+        guard isDeviceReady, !manager.isLoading, !hasInitiallyLoaded, !hasRestoredState else { return }
+        hasInitiallyLoaded = true
+        // A picker opened before connection must restore the connected root,
+        // not the placeholder's empty navigation/storage state.
+        savedNavigationStack = manager.navigationStack
+        savedStorage = manager.selectedStorage
+        initializeRootColumn()
     }
 
-    /// Reuse the manager's root walk, including in-flight and empty results.
     private func initializeRootColumn() {
-        guard isDeviceReady, !hasInitiallyLoaded else { return }
-        if manager.currentPath == "/" {
-            hasInitiallyLoaded = true
-            pendingColumnLoad = 0
-            captureWalkResultIfPending()
-        } else if !manager.isLoading {
-            // Wait for any existing subdirectory walk before requesting root.
-            hasInitiallyLoaded = true
+        if manager.currentPath == "/" && !manager.sortedFiles.isEmpty {
+            // Best case: manager is already at root with loaded files. Zero walks.
+            columnDirectories = [manager.sortedFiles]
+            columnSelections = [nil]
+        } else {
+            // Manager is at a subdirectory or files not loaded yet.
+            // Navigate to root — this triggers exactly one walk.
             loadColumn(path: "/", forColumnIndex: 0)
         }
     }
@@ -174,13 +182,15 @@ struct ShareDestinationPickerView: View {
             Spacer()
             ProgressView()
                 .controlSize(.small)
-            Text("Waiting for device connection…")
+            Text(manager.isTransferBusy ? String(localized: "Transfer") : String(localized: "Waiting for device connection…"))
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
-            Text("Connect an MTP device via USB cable \n and ensure it is in file transfer mode.")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
+            if !manager.isTransferBusy {
+                Text("Connect an MTP device via USB cable \n and ensure it is in file transfer mode.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity)
@@ -195,17 +205,20 @@ struct ShareDestinationPickerView: View {
                 Image(systemName: "smartphone")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
-                if manager.availableDevices.count > 1 {
+                if !availableDevices.isEmpty && (availableDevices.count > 1 || availableDevices.first?.id != manager.deviceId) {
                     Picker("", selection: Binding(
-                        // Match the USB identifiers used by the available-device tags.
                         get: { manager.deviceId },
                         set: { newId in
                             if newId != manager.deviceId {
-                                manager.switchDevice(to: newId)
+                                restoreMainViewState()
+                                onSelectDevice(newId)
                             }
                         }
                     )) {
-                        ForEach(manager.availableDevices, id: \.id) { device in
+                        if !availableDevices.contains(where: { $0.id == manager.deviceId }) {
+                            Text("No Device").tag(manager.deviceId)
+                        }
+                        ForEach(availableDevices, id: \.id) { device in
                             Text(device.displayName).tag(device.id)
                         }
                     }
@@ -233,16 +246,9 @@ struct ShareDestinationPickerView: View {
                     Picker("", selection: Binding(
                         get: { manager.selectedStorage?.id ?? "" },
                         set: { newId in
-                            guard newId != manager.selectedStorage?.id,
-                                  !manager.isLoading, pendingColumnLoad == nil,
-                                  let storage = device.storages.first(where: { $0.id == newId }) else { return }
-                            // Only a user-initiated storage change needs a new walk.
-                            resetColumns()
-                            manager.selectedStorage = storage
-                            manager.navigationStack = ["/"]
-                            savedNavigationStack = ["/"]
-                            hasInitiallyLoaded = true
-                            loadColumn(path: "/", forColumnIndex: 0)
+                            if let storage = device.storages.first(where: { $0.id == newId }) {
+                                manager.selectedStorage = storage
+                            }
                         }
                     )) {
                         ForEach(device.storages) { storage in
@@ -251,6 +257,7 @@ struct ShareDestinationPickerView: View {
                     }
                     .labelsHidden()
                     .frame(maxWidth: 200)
+                    .disabled(manager.isLoading || manager.isTransferBusy)
                 } else if let storage = manager.selectedStorage {
                     Text(storage.name)
                         .font(.system(size: 12, weight: .medium))
@@ -273,7 +280,6 @@ struct ShareDestinationPickerView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .disabled(manager.isLoading || pendingColumnLoad != nil || !hasInitiallyLoaded)
     }
     
     // MARK: - Column Browser (Finder-like)
@@ -480,7 +486,7 @@ struct ShareDestinationPickerView: View {
                 onConfirm(pendingURLs, selectedPath)
             }
             .keyboardShortcut(.return, modifiers: [])
-            .disabled(!isDeviceReady || manager.isLoading || pendingColumnLoad != nil || !hasInitiallyLoaded)
+            .disabled(!isDeviceReady || !hasInitiallyLoaded || manager.isLoading || pendingColumnLoad != nil)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
@@ -492,7 +498,11 @@ struct ShareDestinationPickerView: View {
     /// The column browser's `loadFiles` calls overwrite `manager.files` as a side effect;
     /// this method reverts `navigationStack` and reloads the original directory's files.
     private func restoreMainViewState(reloadFiles: Bool = true) {
-        pendingColumnLoad = nil  // Prevent sheet's onChange from capturing the restoration walk
+        guard !hasRestoredState else { return }
+        hasRestoredState = true
+        pendingColumnLoad = nil
+        guard hasInitiallyLoaded, manager.connectionState.isConnected, !manager.isTransferBusy else { return }
+        if reloadFiles, let id = savedStorage?.id, let current = manager.connectionState.device?.storages.first(where: { $0.id == id }) { manager.selectedStorage = current }
         manager.navigationStack = savedNavigationStack
         if reloadFiles {
             let pathToRestore = savedNavigationStack.last ?? "/"
@@ -506,13 +516,12 @@ struct ShareDestinationPickerView: View {
     /// The result is captured via `onChange(of: manager.files)` into `columnDirectories[forColumnIndex]`.
     /// Guarded: only one walk at a time — a new request is dropped if one is already in flight.
     private func loadColumn(path: String, forColumnIndex index: Int) {
-        guard isDeviceReady, !manager.isLoading, pendingColumnLoad == nil else { return }
+        guard pendingColumnLoad == nil, !hasRestoredState, isDeviceReady else { return }
         pendingColumnLoad = index
         manager.loadFiles(at: path)
     }
     
     private func selectItem(_ file: MTPFile, at columnIndex: Int) {
-        guard isDeviceReady, !manager.isLoading, pendingColumnLoad == nil else { return }
         let keepCount = columnIndex + 1
         columnDirectories = Array(columnDirectories.prefix(keepCount))
         columnSelections = Array(columnSelections.prefix(keepCount))
@@ -637,7 +646,7 @@ struct ShareDestinationPickerView: View {
 #Preview("ShareDestinationPicker") {
     ShareDestinationPickerView(
         manager: {
-            let m = MTPManager()
+            let m = MTPManager(deviceId: "preview")
             return m
         }(),
         pendingURLs: [
