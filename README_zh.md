@@ -26,7 +26,30 @@
 
 ---
 
-## 新推出
+## 新闻
+
+<details open>
+
+<summary>
+  
+### 即将推出
+</summary>
+
+#### 实时活动
+
+隆重介绍实时活动。 在 **macOS 27.3** 或更新版本，你可以实时从菜单栏获知传输进度。在全新的 **MacBook Pro PROLED XDR 屏幕** 型号上，这一活动将以灵动岛的形式呈现。
+
+![Live Activity1](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Live_Activity-1.PNG)
+![Live Activity2](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Live_Activity-2.PNG)
+
+</details>
+
+<details>
+
+<summary>
+  
+### swiftmtp-cli
+</summary>
 
 `swiftmtp-cli` 是一个功能强大、轻量级的 macOS 命令行工具，旨在轻松管理 MTP 设备。它用 Swift 原生构建，并由全新 `Gomtp` 后端提供支持，允许用户轻松使用 AI Agent 与连接的 Android 设备或相机快速交互。
 
@@ -35,6 +58,8 @@
 `swiftmtp-cli` 位于 `SwiftMTP.app/Contents/MacOS`。
 
 使用指南 `CLI_USAGE.md` 可通过“文件 - 导出 CLI 使用指南”菜单获得。
+
+</details>
 
 ---
 
@@ -69,16 +94,17 @@ AI API 接入同时支持 OpenAI 和 Anthropic 两种格式的 API。在 API End
 
 ## 截图
 
-![Main UI](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/screenshot.png)
-
-| "文件"菜单和快捷键                | "前往"菜单和快捷键              |
+| 画廊视图                                           | 图标视图                                       |
 | ------------------------------------------------ | -------------------------------------------- |
-| ![File Menu](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/file_menu_in_Tahoe.png) | ![Go Menu](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/go_menu_in_Tahoe.png) |
+| ![Gallery View](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Gallery_View.png) | ![Icon View](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Icon_View.png) |
 
 | 自然语言搜索                                      | 智能设备分析                                         |
 | ------------------------------------------------------------ | ------------------------------------------------------------ |
 | ![NLSearch](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/NLSearch.png) | ![DIA](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Device_Info_Analysis.png) |
 
+| 访达菜单中的分享                                    | 设备目录选择                                   |
+| ------------------------------------------------ | -------------------------------------------- |
+| ![Menu](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Share_Menu.png) | ![Share Picker](https://github.com/Neighbor-Z/SwiftMTP/blob/main/Materials/Share_Picker.png) |
 
 ---
 
@@ -103,14 +129,15 @@ AI API 接入同时支持 OpenAI 和 Anthropic 两种格式的 API。在 API End
 
 ```text
 SwiftMTP/
-├──SwiftMTP/             # Swift 主程序
-│   ├── App/             # 应用入口 (SwiftMTPApp.swift)
-│   ├── Views/           # SwiftUI 视图组件
-│   ├── Models/          # 数据模型
-│   └── Services/        # 核心逻辑
-├──GomtpShim/            # C 语言桥接层 (Bridging Swift & MTP Kernel)            
-├──lib/                  # 运行时依赖 (gomtp.dylib, libusb.dylib)
-└──swiftmtp-cli/         # cli 相关
+├──SwiftMTP/                # Swift 主程序
+│   ├── SwiftMTPApp.swift   # 应用入口
+│   ├── Views/              # SwiftUI 视图组件
+│   ├── Models/             # 数据模型
+│   └── Services/           # 核心逻辑
+├──GomtpShim/               # C 语言桥接层 (Bridging Swift & MTP Kernel)            
+├──lib/                     # 运行时依赖 (gomtp.dylib, libusb.dylib)
+├──SendToSwiftMTPExtension/ # 分享扩展
+└──swiftmtp-cli/            # cli 相关
 ````
 
 -----
@@ -140,7 +167,13 @@ brew tap neighbor-z/swiftmtp && brew install --cask swiftmtp
 
 -----
 
+<details>
+  
+<summary> 
+
 ## 已实现
+
+</summary>
 
 - [x] 拖拽传输功能
 - [x] 自动识别设备并连接
@@ -153,6 +186,8 @@ brew tap neighbor-z/swiftmtp && brew install --cask swiftmtp
 - [x] 粘贴导入
 - [x] 多设备连接 (v1.1)
 - [x] 取消传输 (v1.1)
+
+</details>
 
 ## 常见问题
 
