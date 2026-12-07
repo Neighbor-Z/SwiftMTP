@@ -19,6 +19,20 @@ struct ErrorStringLocalizer {
                lowercased.contains("transfer cancelled by user") ||
                lowercased.contains("cancelled")
     }
+
+    /// Determines if the underlying libusb/MTP connection was closed or left desynchronized.
+    static func isFatalUSBOrSessionError(_ errorString: String) -> Bool {
+        let lowercased = errorString.lowercased()
+        return errorString.contains("LIBUSB_ERROR_TIMEOUT") ||
+               errorString.contains("LIBUSB_ERROR_IO") ||
+               errorString.contains("LIBUSB_ERROR_PIPE") ||
+               errorString.contains("LIBUSB_ERROR_OVERFLOW") ||
+               errorString.contains("LIBUSB_ERROR_ACCESS") ||
+               errorString.contains("LIBUSB_ERROR_OTHER") ||
+               lowercased.contains("device is not open") ||
+               lowercased.contains("transaction id mismatch") ||
+               lowercased.contains("want container_response")
+    }
     
     /// Determines if the error is a permission/access denied error
     static func isPermissionError(_ errorString: String) -> Bool {
@@ -254,6 +268,9 @@ struct ErrorStringLocalizer {
         
         // USB-related errors
         if lowercased.contains("libusb") || lowercased.contains("usb") {
+            if lowercased.contains("timeout") {
+                return String(localized: "USB transfer timed out")
+            }
             if lowercased.contains("no device") {
                 return String(localized: "Device not found")
             }

@@ -33,6 +33,7 @@ final class MultiDeviceCoordinator: ObservableObject {
 
     private var sessionWindows: [String: NSWindow] = [:]
     private var managerConnectionCancellables: [String: AnyCancellable] = [:]
+    private var managerTransferCancellables: [String: AnyCancellable] = [:]
     let placeholderManager = MTPManager(deviceId: "")
 
     /// ViewModeSettings reference for AppKit window creation.
@@ -52,6 +53,7 @@ final class MultiDeviceCoordinator: ObservableObject {
     private var scanSnapshot: [String: (ObjectIdentifier, Int)] = [:]
     private var scanInFlight = false
     private var scanRequested = false
+    private var scanDeferredForTransfer = false
     private var lastScanWasIncomplete = false
     private var manuallyDisconnected: Set<String> = []
 
@@ -108,6 +110,7 @@ final class MultiDeviceCoordinator: ObservableObject {
             self?.handleUnexpectedDisconnect(id)
         }
         observeConnectionState(for: manager, deviceId: deviceId)
+        observeTransferState(for: manager, deviceId: deviceId)
         connectedManagers[deviceId] = manager
         manager.connectDevice()
     }
@@ -133,6 +136,20 @@ final class MultiDeviceCoordinator: ObservableObject {
 
                 if self.deferredRescanIds.remove(deviceId) != nil, !manager.isConnectionBusy {
                     self.scheduleDeviceScan(delay: 0.3, withFollowUp: false)
+                }
+            }
+    }
+
+    private func observeTransferState(for manager: MTPManager, deviceId: String) {
+        managerTransferCancellables[deviceId] = manager.$isTransferActive
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak manager] active in
+                guard let self, let manager else { return }
+                guard self.connectedManagers[deviceId] === manager else { return }
+                if !active, !self.isAnyTransferActive, self.scanDeferredForTransfer {
+                    self.scanDeferredForTransfer = false
+                    self.scheduleDeviceScan(delay: 0.4, withFollowUp: false)
                 }
             }
     }
@@ -278,6 +295,11 @@ final class MultiDeviceCoordinator: ObservableObject {
 
     func fetchAvailableDevices() {
         guard Thread.isMainThread else { DispatchQueue.main.async { self.fetchAvailableDevices() }; return }
+        if isAnyTransferActive {
+            scanDeferredForTransfer = true
+            return
+        }
+        scanDeferredForTransfer = false
         guard !scanInFlight else { scanRequested = true; return }
         scanInFlight = true
         scanSnapshot = connectedManagers.mapValues { (ObjectIdentifier($0), $0.connectionRevision) }
@@ -447,10 +469,14 @@ final class MultiDeviceCoordinator: ObservableObject {
         do {
             self.availableDevices = complete ? devices : devices + self.availableDevices.filter { old in !devices.contains(where: { $0.id == old.id }) }
             if !complete {
-                self.deviceScanWorkItem?.cancel()
-                let retry = DispatchWorkItem { [weak self] in self?.fetchAvailableDevices() }
-                self.deviceScanWorkItem = retry
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: retry)
+                if isAnyTransferActive {
+                    scanDeferredForTransfer = true
+                } else {
+                    self.deviceScanWorkItem?.cancel()
+                    let retry = DispatchWorkItem { [weak self] in self?.fetchAvailableDevices() }
+                    self.deviceScanWorkItem = retry
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: retry)
+                }
             }
 
             // Check if any managed device disappeared from the bus
@@ -485,6 +511,7 @@ final class MultiDeviceCoordinator: ObservableObject {
                 }
                 self.connectedManagers.removeValue(forKey: id)
                 self.managerConnectionCancellables.removeValue(forKey: id)
+                self.managerTransferCancellables.removeValue(forKey: id)
                 self.manuallyDisconnected.remove(id)
                 self.pendingStorageSelection.removeValue(forKey: id)
                 self.openSessionDeviceIds.remove(id)

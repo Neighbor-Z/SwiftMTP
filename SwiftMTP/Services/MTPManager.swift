@@ -460,6 +460,15 @@ final class MTPManager: ObservableObject {
                 } else if ErrorStringLocalizer.isTransferCancelledError(errorString) {
                     errorMessage = ErrorStringLocalizer.localize(errorString)
                     reconnectAndRestore(to: currentPath)
+                } else if ErrorStringLocalizer.isFatalUSBOrSessionError(errorString) {
+                    if completedOp != .uploading {
+                        transferReportTitle = String(localized: "Download incomplete")
+                        transferReport = result?.failureSummary ?? ErrorStringLocalizer.localize(errorString)
+                    } else {
+                        transferReportTitle = String(localized: "Upload incomplete")
+                        transferReport = ErrorStringLocalizer.localize(errorString)
+                    }
+                    reconnectAndRestore(to: currentPath)
                 } else if completedOp != .uploading {
                     // A partial download must remain an error, even if some files succeeded.
                     transferReportTitle = String(localized: "Download incomplete")
