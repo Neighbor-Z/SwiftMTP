@@ -14,6 +14,12 @@ final class MTPManager: ObservableObject {
     @Published var isLoading: Bool = false
     @Published var transferProgress: Double? = nil
     @Published var transferStats: TransferStatistics? = nil
+    @Published private(set) var preparedFiles = 0
+    @Published private(set) var isPreparingDownload = false
+    private var preparedOffset = 0
+    private(set) var preparationTotal: Int?
+    private var scannedFiles = 0
+    private var lastPreparationUpdate: TimeInterval = 0
     @Published var silentTransferStats: TransferStatistics? = nil
     @Published var errorMessage: String? = nil
     @Published private(set) var isTransferActive: Bool = false
@@ -23,6 +29,12 @@ final class MTPManager: ObservableObject {
     @Published private(set) var transferReportTitle = String(localized: "Download incomplete")
     @Published private(set) var capacityWarning: String?
     @Published var directoryWarning: String?
+    @Published var directoryError: String?
+    private var walkFallback: [String]?
+    private var pendingWalkRecovery: (path: String, message: String)?
+    private var retryingWalk = false
+    private var sessionReplaced = false
+    private var queuedTransferFailure: TransferResult?
     @Published var lastDirectoryJson: String = ""
     
     /// The deviceId this manager is scoped to. Set once at init, never changes.
@@ -38,8 +50,10 @@ final class MTPManager: ObservableObject {
     var isConnectionBusy: Bool { operation == .initializing || operation == .fetchingStorages || operation == .disposing }
     /// Invoked when an active MTP operation discovers that the device disconnected unexpectedly.
     var onUnexpectedDisconnect: ((String) -> Void)?
-    private var canStartOperation: Bool { connectionState.isConnected && (operation == .none || operation == .walking) }
-    private enum RequestChannel { case operation, capacity, cancel }
+    private var canStartOperation: Bool {
+        connectionState.isConnected && operation == .none && pendingWalkRecovery == nil
+    }
+    private enum RequestChannel { case operation, walk, capacity, cancel }
     private var requestIDs: [RequestChannel: String] = [:]
     private var sessionID = UUID().uuidString
     private var disconnectAfterConnect = false
@@ -64,23 +78,24 @@ final class MTPManager: ObservableObject {
         }
     }
 
-    func hasConflictingItems(for sourceURLs: [URL]) -> Bool {
-        guard !sourceURLs.isEmpty else { return false }
-        let existingNames = Set(files.map { $0.name })
-        for url in sourceURLs {
-            if existingNames.contains(url.lastPathComponent) {
-                return true
-            }
-        }
-        return false
+    private var walkPath: String?
+    private var walkSequence: UInt64 = 0
+    private var confirmedDirectory: (storage: String, path: String)?
+    private var pendingRootReload = false
+
+    func canWrite(to path: String) -> Bool {
+        canStartOperation && !isLoading && requestIDs[.walk] == nil &&
+        confirmedDirectory?.storage == selectedStorage?.id &&
+        confirmedDirectory?.path.utf8.elementsEqual(path.utf8) == true
     }
-    
+
+    var canModifyDirectory: Bool { canWrite(to: currentPath) }
+
     // MARK: – Gomtp routing (C callbacks cannot capture Swift context)
     private enum Operation {
         case none
         case initializing
         case fetchingStorages
-        case walking
         case deleting
         case makingDirectory
         case renaming
@@ -92,11 +107,16 @@ final class MTPManager: ObservableObject {
 
     private var operation: Operation = .none
     private var downloadRequestJSON: String?
+    private var promiseDestinations: [String: PromiseDestination]?
+    private var promiseTransfer: PromiseTransfer?
+    @Published private(set) var waitingForFinder = false
+    private var promiseTimeout: DispatchWorkItem?
+    private let promiseWaitInterval: TimeInterval
     private var downloadRetryConfirmed = false
     private var hasTransferOperation: Bool {
         operation == .downloading || operation == .silentDownloading || operation == .uploading
     }
-    private var transferCompletion: ((Error?) -> Void)?
+    private var transferCompletion: ((Error?, Set<String>) -> Void)?
     private var scopedSourceURLs: [URL] = []
     private var scopedDestinationURL: URL?
     private var connectionGeneration = 0
@@ -105,12 +125,6 @@ final class MTPManager: ObservableObject {
     private var reconnectAfterDispose = false
     private var cachedDeviceInfo: (name: String, manufacturer: String)? = nil
     private var pendingNavigationPath: String? = nil
-    
-    // MARK: – Promise Downloads (for multi-select drag-drop)
-    private let promiseQueueLock = DispatchQueue(label: "app.swiftmtp.promise-queue", attributes: [])
-    private var promiseDownloadBatch: [(file: MTPFile, destination: URL, completion: (Error?) -> Void)] = []
-    private var promiseBatchTimer: Timer?
-    private var isProcessingPromiseBatch: Bool = false
     
     // MARK: – USB Monitor (kept for USB protocol detection only)
     private var usbMonitor: USBMonitor?
@@ -156,10 +170,7 @@ final class MTPManager: ObservableObject {
         }
         // A late directory callback must not be interpreted as transfer completion.
         static let walkDone: GomtpOnCbResult = { ptr in
-            MTPManager.route(ptr) { manager, json in
-                guard manager.operation == .walking else { return }
-                manager.handleDone(jsonString: json)
-            }
+            MTPManager.route(ptr, channel: .walk) { $0.handleWalkDone(jsonString: $1) }
         }
         static let transferDone: GomtpOnCbResult = { ptr in
             MTPManager.route(ptr) { manager, json in
@@ -167,7 +178,9 @@ final class MTPManager: ObservableObject {
                 manager.handleDone(jsonString: json)
             }
         }
-        static let preprocess: GomtpOnCbResult = { _ in }
+        static let preprocess: GomtpOnCbResult = { ptr in
+            MTPManager.route(ptr) { $0.handlePreprocess(jsonString: $1) }
+        }
         static let ignore: GomtpOnCbResult = { _ in }
         static let progress: GomtpOnCbResult = { ptr in
             MTPManager.route(ptr) { $0.handleProgress(jsonString: $1) }
@@ -180,8 +193,9 @@ final class MTPManager: ObservableObject {
         }
     }
 
-    init(deviceId: String) {
+    init(deviceId: String, promiseWaitInterval: TimeInterval = 30) {
         self.deviceId = deviceId
+        self.promiseWaitInterval = promiseWaitInterval
         
         // Register in the global registry for callback routing
         Self.registryLock.lock()
@@ -205,9 +219,22 @@ final class MTPManager: ObservableObject {
     }
     
     // MARK: – Callback handlers
-    private func handlePreprocess(jsonPtr: UnsafeMutablePointer<CChar>?) {
-        // Currently unused by the Swift UI.
-        _ = jsonPtr
+    private func handlePreprocess(jsonString: String) {
+        guard operation == .downloading, isPreparingDownload,
+              pendingDownloadConfirmation == nil, !cancellationRequested else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let data = parseEnvelopeData(jsonString) as? [String: Any],
+           let reported = (data["scannedFiles"] as? NSNumber)?.intValue {
+            scannedFiles = max(scannedFiles, reported)
+            preparedFiles = preparedOffset + scannedFiles
+            lastPreparationUpdate = now
+            return
+        }
+        scannedFiles += 1
+        if scannedFiles == 1 || preparedOffset + scannedFiles == preparationTotal || now - lastPreparationUpdate >= 0.1 {
+            preparedFiles = preparedOffset + scannedFiles
+            lastPreparationUpdate = now
+        }
     }
     
     private func handleProgress(jsonString: String) {
@@ -216,7 +243,8 @@ final class MTPManager: ObservableObject {
         // The done callback owns cleanup and the final error/partial-result report.
         guard errorString == nil, let dataAny,
               let progressData = decodeFullTransferProgress(from: dataAny) else { return }
-        let stats = TransferStatistics(progressData: progressData)
+        isPreparingDownload = false
+        let stats = TransferStatistics(progressData: promiseTransfer?.progress(progressData) ?? progressData)
         if operation == .silentDownloading {
             silentTransferStats = stats
         } else {
@@ -227,7 +255,137 @@ final class MTPManager: ObservableObject {
     
     // handleDeviceListDone removed — now handled by MultiDeviceCoordinator.
     
+    // A Finder provider may arrive while the user is navigating. The current
+    // Walk can finish before or after the transfer without completing it.
+    private func handleWalkDone(jsonString: String) {
+        requestIDs.removeValue(forKey: .walk)
+        defer { recoverWalkIfIdle() }
+        let requested = walkPath
+        walkPath = nil
+        let fallback = walkFallback
+        walkFallback = nil
+        guard connectionState.isConnected else { return }
+        isLoading = false
+        let envelope = try? JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any]
+        let kind = envelope?["errorType"] as? String
+        if kind == "ErrorWalkCancelled" {
+            if let fallback { navigationStack = fallback }
+            return
+        }
+        if kind == "ErrorStaleSession" { sessionReplaced = true }
+        let queued = kind == "ErrorSessionInvalidated" || kind == "ErrorStaleSession"
+        let invalidated = queued || envelope?["sessionInvalidated"] as? Bool == true
+        let partial = !invalidated && kind == "ErrorEnumerationIncomplete"
+        let message = envelope?["error"] as? String ?? ""
+        let failed = invalidated || envelope?["complete"] as? Bool == false ||
+            !message.isEmpty || kind?.isEmpty == false
+        if failed && !partial {
+            let error = parseEnvelopeErrorOnly(jsonString) ?? String(localized: "Operation failed")
+            let pathFailure = kind == "ErrorFileNotFound" || kind == "ErrorInvalidPath" || kind == "ErrorLookupIncomplete"
+            if kind == "ErrorDeviceChanged" || (!pathFailure && ErrorStringLocalizer.isDeviceDisconnectedError(error)) {
+                handleDeviceDisconnected()
+                return
+            }
+            if invalidated || (!pathFailure && ErrorStringLocalizer.isFatalUSBOrSessionError(error)) {
+                if !queued, var failure = queuedTransferFailure {
+                    failure.error = message
+                    transferReport = failure.failureSummary
+                }
+                if pendingWalkRecovery == nil || !queued {
+                    pendingWalkRecovery = (fallback?.last ?? currentPath, ErrorStringLocalizer.localize(error))
+                }
+                return
+            }
+            let reason: String
+            switch kind {
+            case "ErrorFileNotFound": reason = String(localized: "The folder does not exist on this device.")
+            case "ErrorLookupIncomplete": reason = String(localized: "Failed to read directory")
+            default: reason = ErrorStringLocalizer.localize(error)
+            }
+            failWalk(reason, fallback: fallback)
+            if fallback == nil, requested == currentPath, currentPath != "/",
+               kind == "ErrorFileNotFound" || kind == "ErrorInvalidPath" {
+                // A restored path can disappear while the USB session is reset.
+                navigationStack = ["/"]
+                pendingRootReload = true
+            }
+            return
+        }
+        retryingWalk = false
+        guard let values = envelope?["data"],
+              let decoded = try? JSONDecoder().decode([GomtpWalkFileInfo].self, from: dataFromAny(values)) else {
+            failWalk(String(localized: "Failed to read directory"), fallback: fallback)
+            return
+        }
+        if let storage = selectedStorage, let requested {
+            confirmedDirectory = (storage.id, requested)
+        }
+        lastDirectoryJson = jsonString
+        directoryWarning = partial ? (message.isEmpty ? kind : message) : nil
+        files = decoded.map { fi in
+            MTPFile(id: String(fi.objectId), name: fi.name, size: fi.size, sizeKnown: fi.sizeKnown ?? true,
+                    dateModified: MTPFile.parseModificationDate(fi.dateAdded) ?? Date(), isDirectory: fi.isFolder,
+                    path: fi.path, extension_: fi.extension_)
+        }
+    }
+
+    private func failWalk(_ message: String, fallback: [String]?) {
+        retryingWalk = false
+        if let fallback {
+            navigationStack = fallback
+        } else {
+            confirmedDirectory = nil
+            files = []
+            lastDirectoryJson = ""
+        }
+        directoryError = message
+    }
+
+    // Walk and transfers have independent request IDs. Never replace an in-flight
+    // transfer callback (or release its security scope) with Dispose.
+    private func recoverWalkIfIdle() {
+        guard requestIDs[.walk] == nil else { return }
+        if pendingRootReload && operation == .none && pendingWalkRecovery == nil {
+            pendingRootReload = false
+            let message = directoryError
+            loadFiles(at: "/")
+            directoryError = message
+            return
+        }
+        guard let recovery = pendingWalkRecovery else { return }
+        if !connectionState.isConnected { pendingWalkRecovery = nil; return }
+        if pendingUploadConfirmation != nil { resolveUploadConflicts(replace: false) }
+        if pendingDownloadConfirmation != nil || (promiseTransfer != nil && downloadRequestJSON == nil) {
+            stopPendingDownload()
+            return
+        }
+        guard operation == .none else { return }
+        pendingWalkRecovery = nil
+        queuedTransferFailure = nil
+        guard !sessionReplaced else {
+            // The replacement belongs to a different session. Reinitializing
+            // it here would close a live handle belonging to another owner.
+            clearWalkState()
+            connectionState = .error(recovery.message)
+            errorMessage = recovery.message
+            return
+        }
+        guard !retryingWalk else {
+            // A persistently broken device must not cause a reconnect loop.
+            retryingWalk = false
+            files = []
+            lastDirectoryJson = ""
+            connectionState = .error(recovery.message)
+            errorMessage = recovery.message
+            disposeStaleBackendSession()
+            return
+        }
+        retryingWalk = true
+        reconnectAndRestore(to: recovery.path)
+    }
+
     private func handleDone(jsonString: String) {
+        defer { recoverWalkIfIdle() }
         if disconnectAfterConnect && (operation == .initializing || operation == .fetchingStorages) {
             let reconnect = reconnectAfterDispose
             disconnectAfterConnect = false
@@ -236,16 +394,43 @@ final class MTPManager: ObservableObject {
             reconnectAfterDispose = reconnect
             return
         }
+        if operation == .uploading, var input = uploadInput,
+           let body = try? JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any],
+           body["errorType"] as? String == "ErrorUploadConflict", body["sessionInvalidated"] as? Bool != true,
+           body["filesSent"] as? Int == 0, body["bytesSent"] as? Int == 0,
+           let conflicts = body["uploadConflicts"] as? [[String: Any]], !conflicts.isEmpty {
+            // A new prompt carries the entire current set. Never accumulate
+            // authorizations for an object that disappeared between attempts.
+            input["approvedConflicts"] = conflicts
+            uploadInput = input
+            requestIDs.removeValue(forKey: .operation)
+            pendingUploadConfirmation = conflicts.compactMap { item in
+                guard let path = item["path"] as? String, let name = item["name"] as? String else { return nil }
+                let requested = (path as NSString).lastPathComponent
+                return name.utf8.elementsEqual(requested.utf8) ? path : "\(path) (\(name))"
+            }
+            if cancellationRequested || pendingWalkRecovery != nil || pendingUploadConfirmation?.count != conflicts.count {
+                resolveUploadConflicts(replace: false)
+            }
+            return
+        }
         if (operation == .downloading || operation == .silentDownloading),
            !downloadRetryConfirmed, downloadRequestJSON != nil,
            let result = try? JSONDecoder().decode(TransferResult.self, from: Data(jsonString.utf8)),
-           result.requiresDownloadConfirmation {
+           result.sessionInvalidated != true, result.requiresDownloadConfirmation {
             pendingDownloadConfirmation = result
-            if cancellationRequested { resolveDownloadPreflight(continueDownload: false); return }
-            transferStats = nil
+            if cancellationRequested || pendingWalkRecovery != nil {
+                resolveDownloadPreflight(continueDownload: false)
+                return
+            }
+            if promiseTransfer?.continueReadable == true {
+                resolveDownloadPreflight(continueDownload: true)
+                return
+            }
+            if promiseTransfer == nil { transferStats = nil }
             silentTransferStats = nil
-            transferProgress = nil
-            isTransferActive = true
+            if transferStats == nil { transferProgress = nil }
+            if !isTransferActive { isTransferActive = true }
             return // Keep the request, destination access and completion until the user decides.
         }
         switch operation {
@@ -354,78 +539,6 @@ final class MTPManager: ObservableObject {
                 }
             }
             
-        case .walking:
-            // Check if this walk was superseded by a newer directory request.
-            // The Go backend returns errorType="ErrorWalkCancelled" when it detects
-            // that a newer Walk has been queued. In that case, silently ignore this
-            // result — the newer Walk's callback will update the UI.
-            let envelope = try? JSONSerialization.jsonObject(with: Data(jsonString.utf8)) as? [String: Any]
-            let errorType = envelope?["errorType"] as? String
-            if errorType == "ErrorWalkCancelled" { return }
-            let partial = envelope?["complete"] as? Bool == false
-            let warning = partial ? envelope?["error"] as? String : nil
-
-            if !partial, let errorString = parseEnvelopeErrorOnly(jsonString) {
-                do {
-                    if ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
-                        self.handleDeviceDisconnected()
-                    } else {
-                        self.isLoading = false
-                        let localizedError = ErrorStringLocalizer.localize(errorString)
-                        self.connectionState = .error(localizedError)
-                        self.errorMessage = localizedError
-                    }
-                }
-                operation = .none
-                return
-            }
-
-            do {
-                self.lastDirectoryJson = jsonString
-            }
-            
-            guard let filesAny = parseEnvelopeData(jsonString) else {
-                do { self.isLoading = false }
-                operation = .none
-                return
-            }
-            
-            let filesData = dataFromAny(filesAny)
-            if filesData.isEmpty {
-                // e.g. empty directory listing: gomtp typically returns `data: []`.
-                do {
-                    self.files = []
-                    self.isLoading = false
-                }
-                operation = .none
-                return
-            }
-            guard let decoded = try? JSONDecoder().decode([GomtpWalkFileInfo].self, from: filesData) else {
-                do { self.isLoading = false }
-                operation = .none
-                return
-            }
-            
-            let mappedFiles: [MTPFile] = decoded.map { fi in
-                MTPFile(
-                    id: String(fi.objectId),
-                    name: fi.name,
-                    size: fi.size,
-                    sizeKnown: fi.sizeKnown ?? true,
-                    dateModified: MTPFile.parseModificationDate(fi.dateAdded) ?? Date(),
-                    isDirectory: fi.isFolder,
-                    path: fi.path,
-                    extension_: fi.extension_
-                )
-            }
-            
-            do {
-                self.directoryWarning = warning
-                self.files = mappedFiles
-                self.isLoading = false
-            }
-            operation = .none
-            
         case .deleting, .makingDirectory, .renaming:
             operation = .none
             if let errorString = parseEnvelopeErrorOnly(jsonString) {
@@ -445,22 +558,86 @@ final class MTPManager: ObservableObject {
 
         case .silentDownloading, .downloading, .uploading:
             let completedOp = operation
+            let isPromise = completedOp == .downloading && transferCompletion != nil
             let errorString = parseEnvelopeErrorOnly(jsonString)
-            let result = try? JSONDecoder().decode(TransferResult.self, from: Data(jsonString.utf8))
+            var result = try? JSONDecoder().decode(TransferResult.self, from: Data(jsonString.utf8))
+            let completed = Set(result?.completedSources ?? [])
+            let partial: PartialDownloadError?
+            if isPromise, let result, result.isPartialEnumeration, downloadRetryConfirmed, !cancellationRequested {
+                partial = PartialDownloadError(message: result.issueDetails, conflicts: result.conflictingSources ?? [])
+            } else {
+                partial = nil
+            }
+            if let transfer = promiseTransfer, var current = result {
+                let conflict = current.fileConflict == true && current.sessionInvalidated != true
+                transfer.recordPartialResults(current, completed: completed)
+                if (errorString == nil || conflict || partial != nil), !transfer.isLastRequest, !cancellationRequested {
+                    let stats = transfer.commit(current, previous: transferStats)
+                    transferStats = stats
+                    transferProgress = stats.overallProgress
+                    // The batch checks its queue after delivering this request's
+                    // completions. A gap alone must not split the overlay.
+                    requestIDs.removeValue(forKey: .operation)
+                    if let total = preparationTotal {
+                        preparedFiles = min(total, preparedOffset + transfer.requestCount)
+                    } else {
+                        preparedFiles = preparedOffset + max(scannedFiles, Int(current.filesSent ?? 0))
+                    }
+                    finishTransferRequest(errorString: errorString, completed: completed, conflict: conflict, partial: partial)
+                    return
+                }
+                // Cancellation can race a successful final USB reply for
+                // this request while other Finder providers are still queued.
+                if cancellationRequested { transfer.recordCancelledPromises() }
+                transfer.includePreviousResults(in: &current)
+                result = current
+            }
             operation = .none
             isTransferActive = false
             transferProgress = nil
             transferStats = nil
             silentTransferStats = nil
-            finishTransferCompletion(errorString: errorString)
+            finishTransferCompletion(errorString: errorString, completed: completed,
+                                     conflict: isPromise && result?.fileConflict == true && result?.sessionInvalidated != true,
+                                     partial: partial)
 
+            if errorString == nil, let result, result.hasPartialResults {
+                transferReportTitle = String(localized: "Download incomplete")
+                transferReport = result.failureSummary
+                return
+            }
             if let errorString {
-                if ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
+                let queued = result?.errorType == "ErrorSessionInvalidated" || result?.errorType == "ErrorStaleSession"
+                if result?.errorType == "ErrorStaleSession" { sessionReplaced = true }
+                if queued, completedOp != .uploading {
+                    if let recovery = pendingWalkRecovery { result?.error = recovery.message }
+                    if requestIDs[.walk] != nil { queuedTransferFailure = result }
+                }
+                let classifyMessage = result?.isLocalFailure != true && !queued
+                if completedOp == .uploading, let backup = result?.backupPath {
+                    transferReportTitle = String(localized: "Upload incomplete")
+                    transferReport = result?.error ?? backup
+                    if result?.errorType == "ErrorDeviceChanged" {
+                        handleDeviceDisconnected()
+                    } else if result?.sessionInvalidated == true {
+                        scheduleRecovery(errorString)
+                    } else {
+                        refreshStorageCapacity()
+                        loadFiles(at: currentPath)
+                    }
+                } else if classifyMessage && ErrorStringLocalizer.isDeviceDisconnectedError(errorString) {
                     handleDeviceDisconnected()
-                } else if ErrorStringLocalizer.isTransferCancelledError(errorString) {
-                    errorMessage = ErrorStringLocalizer.localize(errorString)
-                    reconnectAndRestore(to: currentPath)
-                } else if ErrorStringLocalizer.isFatalUSBOrSessionError(errorString) {
+                } else if classifyMessage && ErrorStringLocalizer.isTransferCancelledError(errorString) {
+                    if isPromise, var result, (result.filesSent ?? 0) > 0 || result.hasPartialResults {
+                        result.error = String(localized: "Transfer cancelled")
+                        transferReportTitle = String(localized: "Download incomplete")
+                        transferReport = result.failureSummary
+                    } else {
+                        errorMessage = ErrorStringLocalizer.localize(errorString)
+                    }
+                    scheduleRecovery(errorString)
+                } else if queued || result?.sessionInvalidated == true ||
+                            (classifyMessage && ErrorStringLocalizer.isFatalUSBOrSessionError(errorString)) {
                     if completedOp != .uploading {
                         transferReportTitle = String(localized: "Download incomplete")
                         transferReport = result?.failureSummary ?? ErrorStringLocalizer.localize(errorString)
@@ -468,7 +645,7 @@ final class MTPManager: ObservableObject {
                         transferReportTitle = String(localized: "Upload incomplete")
                         transferReport = ErrorStringLocalizer.localize(errorString)
                     }
-                    reconnectAndRestore(to: currentPath)
+                    scheduleRecovery(errorString)
                 } else if completedOp != .uploading {
                     // A partial download must remain an error, even if some files succeeded.
                     transferReportTitle = String(localized: "Download incomplete")
@@ -482,18 +659,12 @@ final class MTPManager: ObservableObject {
                 return
             }
 
-            guard completedOp != .silentDownloading else { return }
-            if completedOp == .uploading { refreshStorageCapacity() }
-            loadFiles(at: currentPath)
-            if !NSApplication.shared.isActive {
-                let content = UNMutableNotificationContent()
-                content.title = String(localized: "Transfer Complete")
-                content.body = completedOp == .uploading ? String(localized: "Import completed successfully.") : String(localized: "Export completed successfully.")
-                let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
-                UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
-                    if granted { UNUserNotificationCenter.current().add(request) }
-                }
+            guard completedOp != .silentDownloading, !isPromise else { return }
+            if completedOp == .uploading {
+                refreshStorageCapacity()
+                loadFiles(at: currentPath)
             }
+            notifyTransferComplete(uploading: completedOp == .uploading)
 
         case .disposing:
             connectionState = .disconnected
@@ -523,6 +694,7 @@ final class MTPManager: ObservableObject {
         if disconnectAfterConnect { reconnectAfterDispose = true; return }
         if operation == .disposing { reconnectAfterDispose = true; return }
         guard !hasTransferOperation, !isConnectionBusy, !connectionState.isConnected else { return }
+        requestIDs.removeValue(forKey: .walk)
         sessionID = UUID().uuidString
         connectionGeneration += 1
         capacityWarning = nil
@@ -546,6 +718,8 @@ final class MTPManager: ObservableObject {
     
     func disconnectDevice() {
         guard !hasTransferOperation, operation != .disposing else { return }
+        clearWalkState()
+        requestIDs.removeValue(forKey: .walk)
         reconnectAfterDispose = false
         connectionState = .disconnected
         invalidateCapacityRefresh()
@@ -573,22 +747,19 @@ final class MTPManager: ObservableObject {
         guard canStartOperation else { return }
         guard directory.isDirectory else { return }
         let newPath = currentPath == "/" ? "/\(directory.name)" : "\(currentPath)/\(directory.name)"
-        navigationStack.append(newPath)
-        loadFiles(at: newPath)
+        navigateToStack(navigationStack + [newPath])
     }
     
     func navigateBack() {
         guard canStartOperation else { return }
         guard canGoBack else { return }
-        navigationStack.removeLast()
-        loadFiles(at: currentPath)
+        navigateToStack(Array(navigationStack.dropLast()))
     }
     
     func navigate(toIndex index: Int) {
         guard canStartOperation else { return }
         guard index < navigationStack.count else { return }
-        navigationStack = Array(navigationStack.prefix(index + 1))
-        loadFiles(at: currentPath)
+        navigateToStack(Array(navigationStack.prefix(index + 1)))
     }
 
     /// Navigate directly to an absolute path (e.g. "/Pictures/Screenshots").
@@ -603,17 +774,28 @@ final class MTPManager: ObservableObject {
             current += "/\(component)"
             stack.append(current)
         }
+        navigateToStack(stack)
+    }
+
+    private func navigateToStack(_ stack: [String]) {
+        // Until the matching Walk succeeds, files still belong to the last
+        // displayed directory, even if another navigation supersedes this one.
+        let previous = walkFallback ?? (canModifyDirectory ? navigationStack : [])
         navigationStack = stack
-        loadFiles(at: path)
+        loadFiles(at: currentPath, previous: previous.isEmpty ? nil : previous)
     }
     
     // MARK: – File Listing
-    func loadFiles(at path: String) {
+    func loadFiles(at path: String, previous: [String]? = nil) {
         guard canStartOperation else { return }
         guard let storage = selectedStorage else { return }
         guard storage.id != "" else { return }
         
-        directoryWarning = nil
+        if previous == nil { directoryWarning = nil }
+        directoryError = nil
+        walkPath = path
+        walkSequence &+= 1
+        walkFallback = previous
         isLoading = true
         
         let storageId = self.uint32FromStorageId(storage.id)
@@ -623,19 +805,19 @@ final class MTPManager: ObservableObject {
             "deviceId": self.deviceId,
             "storageId": Int(storageId),
             "fullPath": path,
+            "walkSequence": walkSequence,
             "recursive": false,
             "skipDisallowedFiles": false,
             "skipHiddenFiles": skipHiddenFiles
         ]
         
-        guard let jsonString = self.requestJSON(input) else {
+        guard let jsonString = self.requestJSON(input, channel: .walk) else {
             DispatchQueue.main.async { [weak self] in
                 self?.isLoading = false
             }
             return
         }
         
-        operation = .walking
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
                 GomtpWalk(ptr, CallbackRouter.walkDone)
@@ -644,187 +826,206 @@ final class MTPManager: ObservableObject {
     }
     
     // MARK: – Transfer
-    func download(files: [MTPFile], destinationURL: URL) {
-        guard canStartOperation else { return }
-        guard !files.isEmpty else { return }
-        guard let storage = selectedStorage else { return }
-        
-        let storageId = self.uint32FromStorageId(storage.id)
-        let sources = files.map(\.path)
-        let destination = destinationURL.path
-        
-        DispatchQueue.main.async { [weak self] in
-            self?.isTransferActive = true
-            self?.transferProgress = 0
+    /// Retained by both the Finder request and the synchronous Go call. Device
+    /// removal may finish the UI request before Go has removed a partial file.
+    final class PromiseDestination {
+        let url: URL
+        private let scoped: Bool
+
+        init(_ url: URL) {
+            self.url = url
+            scoped = url.startAccessingSecurityScopedResource()
         }
-        beginSecurityScopedAccess(destinationURL: destinationURL)
-        
-        let preprocessFiles = true
-        
-        let input: [String: Any] = [
-            "deviceId": self.deviceId,
-            "storageId": Int(storageId),
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": preprocessFiles
-        ]
-        
-        guard let jsonString = requestJSON(input) else {
-            DispatchQueue.main.async { [weak self] in
-                self?.isTransferActive = false
-                self?.transferProgress = nil
-            }
-            endSecurityScopedAccess()
+
+        deinit {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    static func existingSources(_ files: [MTPFile], in directory: URL) -> [String] {
+        files.filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.name).path) }.map(\.path)
+    }
+
+    func download(files: [MTPFile], destinationURL: URL, replacing sources: [String] = []) {
+        beginDownload(files, to: destinationURL, preview: false, replacing: sources, completion: nil)
+    }
+
+    private func beginDownload(_ files: [MTPFile], to destination: URL, preview: Bool, replacing: [String] = [],
+                               targets: [String: PromiseDestination]? = nil, transfer: PromiseTransfer? = nil,
+                               completion: ((Error?, Set<String>) -> Void)?) {
+        guard !files.isEmpty else { completion?(nil, []); return }
+        guard transfer?.ended != true else { completion?(CocoaError(.userCancelled), []); return }
+        let continuing = transfer != nil && transfer === promiseTransfer && operation == .downloading
+            && downloadRequestJSON == nil && connectionState.isConnected
+        guard continuing || canStartOperation, let storage = selectedStorage else {
+            completion?(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: canStartOperation ? "No storage selected." : "Another operation is running."
+            ]), [])
             return
         }
-        operation = .downloading
-        startDownload(jsonString)
-    }
-    
-    @discardableResult
-    func upload(sourceURLs: [URL]) -> Bool {
-        guard canStartOperation else { return false }
-        guard !sourceURLs.isEmpty else { return false }
-        guard let storage = selectedStorage else { return false }
-        
-        DispatchQueue.main.async { [weak self] in
-            self?.isTransferActive = true
-            self?.transferProgress = 0
-        }
-        beginSecurityScopedAccess(sourceURLs: sourceURLs)
-        let storageId = uint32FromStorageId(storage.id)
-        let sources = sourceURLs.map(\.path)
-        let destination = currentPath
-        
-        let preprocessFiles = true
-        
-        let input: [String: Any] = [
-            "deviceId": self.deviceId,
-            "storageId": Int(storageId),
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": preprocessFiles
-        ]
-        
-        guard let jsonString = requestJSON(input) else {
-            DispatchQueue.main.async { [weak self] in
-                self?.isTransferActive = false
-                self?.transferProgress = nil
+
+        // The bridge uses path-keyed dictionaries. A drag splits canonically
+        // equivalent paths into separate calls; a folder export cannot safely
+        // overwrite equivalent names in a single destination.
+        guard Set(files.map(\.path)).count == files.count else {
+            let error = CocoaError(.fileWriteFileExists)
+            if let completion {
+                completion(error, [])
+            } else {
+                transferReportTitle = String(localized: "Download incomplete")
+                transferReport = String(localized: "A file or folder with the same name already exists.")
             }
-            endSecurityScopedAccess()
-            return false
+            return
+        }
+        // Keep paths as fallback for stale IDs and older gomtp versions.
+        var ids: [String: UInt32] = [:]
+        for file in files {
+            if let objectID = UInt32(file.id) {
+                ids[file.path] = objectID
+            }
+        }
+        var input: [String: Any] = [
+            "deviceId": deviceId,
+            "storageId": Int(uint32FromStorageId(storage.id)),
+            "sources": files.map(\.path),
+            "sourceObjectIds": ids,
+            "sourceIsDirectory": Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.isDirectory) }),
+            "destination": destination.path,
+            "preprocessFiles": true
+        ]
+        if let targets {
+            input["promises"] = ["targets": targets.mapValues { $0.url.path }]
+            if let transfer { input["batchId"] = transfer.batchID }
+        } else if !replacing.isEmpty {
+            input["replaceSources"] = replacing
+        }
+        guard let jsonString = requestJSON(input) else {
+            completion?(NSError(domain: "MTPManager.Transfer", code: 3,
+                                userInfo: [NSLocalizedDescriptionKey: "Failed to encode download payload."]), [])
+            return
+        }
+        transferCompletion = completion
+        promiseDestinations = targets
+        promiseTransfer = transfer
+        transfer?.begin(files)
+        if targets == nil { beginSecurityScopedAccess(destinationURL: destination) }
+        operation = preview ? .silentDownloading : .downloading
+        if !continuing {
+            if let transfer {
+                preparationTotal = transfer.preparationTotal
+            } else {
+                preparationTotal = files.contains(where: \.isDirectory) ? nil : files.count
+            }
+            preparedFiles = 0
+            scannedFiles = 0
+            transferStats = nil
+            if !preview { transferProgress = 0 }
+            silentTransferStats = nil
+            transferReport = nil
+            if !preview {
+                isTransferActive = true
+            }
         }
         cancellationRequested = false
-        transferReport = nil
-        isLoading = false
-        operation = .uploading
-        DispatchQueue.global(qos: .userInitiated).async {
-            jsonString.withCString { ptr in
-                GomtpUploadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.transferDone)
-            }
+        preparedOffset = preparedFiles
+        scannedFiles = 0
+        isPreparingDownload = !preview
+        downloadRequestJSON = jsonString
+        downloadRetryConfirmed = false
+        sendDownload(jsonString)
+    }
+
+    func notifyTransferComplete(uploading: Bool) {
+        guard NSApp?.isActive == false else { return }
+        let content = UNMutableNotificationContent()
+        content.title = String(localized: "Transfer Complete")
+        content.body = uploading ? String(localized: "Import completed successfully.") : String(localized: "Export completed successfully.")
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { granted, _ in
+            if granted { UNUserNotificationCenter.current().add(request) }
         }
+    }
+
+    // Keep the original sources and their security scopes across a read-only
+    // preflight. A new request can approve only the exact objects Go reported.
+    private var uploadInput: [String: Any]?
+    @Published private(set) var pendingUploadConfirmation: [String]?
+
+    @discardableResult
+    func upload(sourceURLs: [URL]) -> Bool {
+        guard canModifyDirectory, !sourceURLs.isEmpty, let storage = selectedStorage else { return false }
+        let input: [String: Any] = [
+            "deviceId": deviceId, "storageId": Int(uint32FromStorageId(storage.id)),
+            "sources": sourceURLs.map(\.path), "destination": currentPath, "preprocessFiles": true
+        ]
+        guard let jsonString = requestJSON(input) else { return false }
+        beginSecurityScopedAccess(sourceURLs: sourceURLs)
+        uploadInput = input
+        cancellationRequested = false
+        transferReport = nil
+        operation = .uploading
+        isTransferActive = true
+        transferProgress = 0
+        sendUpload(jsonString)
         return true
     }
-    
+
+    private func sendUpload(_ jsonString: String) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            jsonString.withCString { ptr in
+                GomtpUploadFiles(ptr, nil, CallbackRouter.progress, CallbackRouter.transferDone)
+            }
+        }
+    }
+
+    func resolveUploadConflicts(replace: Bool) {
+        guard operation == .uploading, pendingUploadConfirmation != nil else { return }
+        pendingUploadConfirmation = nil
+        if replace, connectionState.isConnected, pendingWalkRecovery == nil,
+           let input = uploadInput, let destination = input["destination"] as? String,
+           destination.utf8.elementsEqual(currentPath.utf8), let storage = selectedStorage,
+           input["storageId"] as? Int == Int(uint32FromStorageId(storage.id)),
+           let json = requestJSON(input) {
+            sendUpload(json)
+            return
+        }
+        operation = .none
+        isTransferActive = false
+        transferProgress = nil
+        transferStats = nil
+        finishTransferCompletion(errorString: nil)
+    }
+
     func downloadPromise(file: MTPFile, to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
         downloadPromiseBatch(files: [file], to: destinationFolderURL, completion: completion)
     }
 
-    /// Reuse the same per-device download for Finder's batch file promises.
     func downloadPromiseBatch(files: [MTPFile], to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
-        if !Thread.isMainThread {
-            DispatchQueue.main.async { self.downloadPromiseBatch(files: files, to: destinationFolderURL, completion: completion) }
-            return
-        }
-        guard !files.isEmpty else {
-            completion(nil)
-            return
-        }
-        if !canStartOperation {
-            completion(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Another transfer is already running."
-            ]))
-            return
-        }
-        guard let storage = selectedStorage else {
-            completion(NSError(domain: "MTPManager.Transfer", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "No storage selected."
-            ]))
-            return
-        }
-        
-        transferCompletion = completion
-        DispatchQueue.main.async { [weak self] in
-            self?.isTransferActive = true
-            self?.transferProgress = 0
-        }
-        
-        let storageId = self.uint32FromStorageId(storage.id)
-        let sources = files.map(\.path)
-        let destination = destinationFolderURL.path
-        let preprocessFiles = true
-        
-        let input: [String: Any] = [
-            "deviceId": self.deviceId,
-            "storageId": Int(storageId),
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": preprocessFiles
-        ]
-        
-        guard let jsonString = requestJSON(input) else {
-            DispatchQueue.main.async { [weak self] in
-                self?.isTransferActive = false
-                self?.transferProgress = nil
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                self.downloadPromiseBatch(files: files, to: destinationFolderURL, completion: completion)
             }
-            finishTransferCompletion(errorString: "Failed to encode download payload.")
             return
         }
-        
-        operation = .downloading
-        startDownload(jsonString)
+        beginDownload(files, to: destinationFolderURL, preview: false) { error, _ in completion(error) }
+    }
+
+    func downloadPromises(files: [MTPFile], targets: [String: PromiseDestination], transfer: PromiseTransfer,
+                          completion: @escaping (Error?, Set<String>) -> Void) {
+        guard let first = files.first, let destination = targets[first.path] else {
+            completion(CocoaError(.fileWriteInvalidFileName), [])
+            return
+        }
+        beginDownload(files, to: destination.url.deletingLastPathComponent(),
+                      preview: false, targets: targets, transfer: transfer, completion: completion)
     }
     
     func downloadAndPreview(file: MTPFile, to destinationFolderURL: URL, completion: @escaping (Error?) -> Void) {
-        if !canStartOperation {
-            completion(NSError(domain: "MTPManager.Transfer", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Another operation is running."
-            ]))
-            return
-        }
-        guard let storage = selectedStorage else {
-            completion(NSError(domain: "MTPManager.Transfer", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "No storage selected."
-            ]))
-            return
-        }
-        
-        transferCompletion = completion
-        
-        let storageId = self.uint32FromStorageId(storage.id)
-        let sources = [file.path]
-        let destination = destinationFolderURL.path
-        let preprocessFiles = true
-        
-        let input: [String: Any] = [
-            "deviceId": self.deviceId,
-            "storageId": Int(storageId),
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": preprocessFiles
-        ]
-        
-        guard let jsonString = requestJSON(input) else {
-            finishTransferCompletion(errorString: "Failed to encode download payload.")
-            return
-        }
-        
-        operation = .silentDownloading
-        startDownload(jsonString)
+        beginDownload([file], to: destinationFolderURL, preview: true, replacing: [file.path]) { error, _ in completion(error) }
     }
     
     func deleteFiles(_ filesToDelete: [MTPFile]) {
-        guard canStartOperation else { return }
+        guard canModifyDirectory else { return }
         guard !filesToDelete.isEmpty else { return }
         guard let storage = selectedStorage else { return }
         
@@ -847,7 +1048,7 @@ final class MTPManager: ObservableObject {
     }
     
     func createFolder(named name: String) {
-        guard canStartOperation else { return }
+        guard canModifyDirectory else { return }
         guard let storage = selectedStorage else { return }
         
         if files.contains(where: { $0.name == name }) {
@@ -860,16 +1061,13 @@ final class MTPManager: ObservableObject {
         let storageId = uint32FromStorageId(storage.id)
         let fullPath = currentPath == "/" ? "/\(name)" : "\(currentPath)/\(name)"
         
-        DispatchQueue.main.async { [weak self] in
-            self?.isLoading = true
-        }
-        
         let input: [String: Any] = [
             "deviceId": self.deviceId,
             "storageId": Int(storageId),
             "fullPath": fullPath
         ]
         guard let jsonString = requestJSON(input) else { return }
+        isLoading = true
         operation = .makingDirectory
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -879,7 +1077,7 @@ final class MTPManager: ObservableObject {
     }
     
     func renameFile(_ file: MTPFile, to newName: String) {
-        guard canStartOperation else { return }
+        guard canModifyDirectory else { return }
         guard let storage = selectedStorage else { return }
         
         if file.name != newName && files.contains(where: { $0.name == newName }) {
@@ -891,10 +1089,6 @@ final class MTPManager: ObservableObject {
         
         let storageId = uint32FromStorageId(storage.id)
         
-        DispatchQueue.main.async { [weak self] in
-            self?.isLoading = true
-        }
-        
         let input: [String: Any] = [
             "deviceId": self.deviceId,
             "storageId": Int(storageId),
@@ -903,6 +1097,7 @@ final class MTPManager: ObservableObject {
         ]
         
         guard let jsonString = requestJSON(input) else { return }
+        isLoading = true
         operation = .renaming
         DispatchQueue.global(qos: .userInitiated).async {
             jsonString.withCString { ptr in
@@ -911,19 +1106,9 @@ final class MTPManager: ObservableObject {
         }
     }
     
-    private func startDownload(_ jsonString: String) {
-        cancellationRequested = false
-        isLoading = false
-        downloadRequestJSON = jsonString
-        downloadRetryConfirmed = false
-        transferReport = nil
-        transferStats = nil
-        silentTransferStats = nil
-        sendDownload(jsonString)
-    }
-
     private func sendDownload(_ jsonString: String) {
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [promiseDestinations] in
+            defer { withExtendedLifetime(promiseDestinations) {} }
             jsonString.withCString { ptr in
                 GomtpDownloadFiles(ptr, CallbackRouter.preprocess, CallbackRouter.progress, CallbackRouter.transferDone)
             }
@@ -932,28 +1117,107 @@ final class MTPManager: ObservableObject {
 
     func resolveDownloadPreflight(continueDownload: Bool) {
         guard pendingDownloadConfirmation != nil else { return }
-        pendingDownloadConfirmation = nil
         if continueDownload, let original = downloadRequestJSON,
            var input = try? JSONSerialization.jsonObject(with: Data(original.utf8)) as? [String: Any] {
             input["preprocessFiles"] = false
             if let jsonString = requestJSON(input) {
+                pendingDownloadConfirmation = nil
+                promiseTransfer?.continueReadable = true
+                preparedFiles = preparedOffset
+                scannedFiles = 0
                 downloadRetryConfirmed = true
-                isTransferActive = operation != .silentDownloading
+                if operation == .silentDownloading { isTransferActive = false }
                 sendDownload(jsonString)
                 return
             }
         }
-        // No transfer started: cancellation here needs neither CancelTransfer nor reconnect.
+        stopPendingDownload()
+    }
+
+    func cancelPromiseTransfer(_ transfer: PromiseTransfer) {
+        guard promiseTransfer === transfer else { return }
+        cancelTransfer()
+    }
+
+    func promiseQueued(_ transfer: PromiseTransfer) {
+        guard promiseTransfer === transfer else { return }
+        clearPromiseWait()
+    }
+
+    private func clearPromiseWait() {
+        promiseTimeout?.cancel()
+        promiseTimeout = nil
+        if waitingForFinder { waitingForFinder = false }
+    }
+
+    func continueWaitingForFinder() {
+        guard waitingForFinder, let transfer = promiseTransfer else { return }
+        waitForPromises(transfer)
+    }
+
+    // Only the batch knows when its queue is empty. No timeout while Go is
+    // running, while awaiting preflight confirmation, or before the first URL.
+    func waitForPromises(_ transfer: PromiseTransfer) {
+        guard promiseTransfer === transfer, downloadRequestJSON == nil, !transfer.ended else { return }
+        clearPromiseWait()
+        if transfer.isLastRequest {
+            stopPendingDownload()
+            return
+        }
+        // Providers may be asked to write before AppKit signals the drop.
+        // Only a missing end callback uses the longer watchdog.
+        schedulePromiseTimeout(transfer, delay: transfer.dragAccepted ? promiseWaitInterval : 10 * promiseWaitInterval)
+    }
+
+    private func schedulePromiseTimeout(_ transfer: PromiseTransfer, delay: TimeInterval) {
+        let timeout = DispatchWorkItem { [weak self, weak transfer] in
+            guard let self, let transfer, self.promiseTransfer === transfer,
+                  self.downloadRequestJSON == nil, !transfer.ended else { return }
+            if self.waitingForFinder {
+                transfer.recordMissingPromises()
+                self.stopPendingDownload()
+            } else {
+                self.waitingForFinder = true
+                self.schedulePromiseTimeout(transfer, delay: self.promiseWaitInterval)
+            }
+        }
+        promiseTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
+    }
+
+    func abandonPromiseTransfer(_ transfer: PromiseTransfer) {
+        guard promiseTransfer === transfer, downloadRequestJSON == nil else { return }
+        stopPendingDownload()
+    }
+
+    // No Go request is running during confirmation or between Finder callbacks.
+    private func stopPendingDownload() {
+        // Finder may discard its remaining providers after a collision, so
+        // there may never be a last Go request to present the accumulated report.
+        let summary = promiseTransfer?.stoppedSummary(preflight: pendingDownloadConfirmation)
+        if let summary {
+            transferReportTitle = String(localized: "Download incomplete")
+            transferReport = summary
+        }
         operation = .none
         isTransferActive = false
         transferProgress = nil
         transferStats = nil
         silentTransferStats = nil
-        finishTransferCompletion(errorString: String(localized: "Download cancelled before transferring files."))
+        finishTransferCompletion(errorString: summary == nil ? String(localized: "Download cancelled before transferring files.") : String(localized: "Transfer cancelled"))
+        recoverWalkIfIdle()
     }
 
     // MARK: – Cancel Transfer
     func cancelTransfer() {
+        if pendingUploadConfirmation != nil {
+            resolveUploadConflicts(replace: false)
+            return
+        }
+        if let transfer = promiseTransfer, downloadRequestJSON == nil {
+            abandonPromiseTransfer(transfer)
+            return
+        }
         if pendingDownloadConfirmation != nil {
             resolveDownloadPreflight(continueDownload: false)
             return
@@ -985,14 +1249,28 @@ final class MTPManager: ObservableObject {
         // We don't reset UI state here — let the transfer's own error handling do it.
     }
     
+    // A transfer and Walk can both have an outstanding terminal callback.
+    // Drain both before replacing the session, preserving the real failure.
+    private func scheduleRecovery(_ message: String) {
+        if pendingWalkRecovery == nil {
+            pendingWalkRecovery = (walkFallback?.last ?? currentPath, ErrorStringLocalizer.localize(message))
+        }
+    }
+
     /// After a user-initiated cancel, the MTP session is left in a corrupt state
     /// (broken transaction IDs, pending USB data, or invalid directory access). We must 
     /// dispose and reconnect to reset the protocol state, then navigate to the target path.
     func reconnectAndRestore(to targetPath: String) {
+        if pendingWalkRecovery != nil { retryingWalk = true }
+        confirmedDirectory = nil
+        pendingRootReload = false
+        let savedPath = pendingWalkRecovery?.path ?? targetPath
+        pendingWalkRecovery = nil
+        walkFallback = nil
         connectionGeneration += 1
         capacityWarning = nil
         reconnectAfterDispose = true
-        let savedPath = targetPath
+        requestIDs.removeValue(forKey: .walk)
         
         // Save the path to restore after reconnection
         pendingNavigationPath = savedPath
@@ -1022,6 +1300,7 @@ final class MTPManager: ObservableObject {
     }
     
     func handleDeviceDisconnected(notifyCoordinator: Bool = true) {
+        clearWalkState()
         let previousSessionID = sessionID
         disconnectAfterConnect = false
         requestIDs.removeAll()
@@ -1030,7 +1309,6 @@ final class MTPManager: ObservableObject {
         pendingStorageID = nil
         connectionGeneration += 1
         capacityWarning = nil
-        directoryWarning = nil
         reconnectAfterDispose = false
         connectionState = .disconnected
         files = []
@@ -1061,6 +1339,7 @@ final class MTPManager: ObservableObject {
     /// Resets local session state and disposes the Go backend container immediately when IOKit
     /// reports that this device's USB state changed (mode switch, interface detach, or port reset).
     func resetForUSBStateChange(disposeBackend: Bool = true) {
+        clearWalkState()
         let previousSessionID = sessionID
         disconnectAfterConnect = false
         reconnectAfterDispose = false
@@ -1070,7 +1349,6 @@ final class MTPManager: ObservableObject {
         pendingStorageID = nil
         connectionGeneration += 1
         capacityWarning = nil
-        directoryWarning = nil
         connectionState = .disconnected
         files = []
         navigationStack = []
@@ -1089,6 +1367,17 @@ final class MTPManager: ObservableObject {
         if disposeBackend, !deviceId.isEmpty {
             disposeBackendSession(sessionId: previousSessionID)
         }
+    }
+
+    // An old discovery result must never disconnect a replacement session.
+    func invalidateBackendSession(_ id: String) {
+        guard !id.isEmpty, id == sessionID, operation != .disposing else { return }
+        if connectionState.isConnected && (hasTransferOperation || requestIDs[.walk] != nil) {
+            scheduleRecovery(String(localized: "Operation failed"))
+            recoverWalkIfIdle()
+            return
+        }
+        resetForUSBStateChange(disposeBackend: false)
     }
 
     /// Releases an open Go backend container after a failed connection step (e.g. `No storages found`)
@@ -1133,23 +1422,62 @@ final class MTPManager: ObservableObject {
         scopedDestinationURL = nil
     }
     
-    private func finishTransferCompletion(errorString: String?) {
+    private func finishTransferCompletion(errorString: String?, completed: Set<String> = [], conflict: Bool = false,
+                                          partial: PartialDownloadError? = nil) {
+        clearPromiseWait()
+        if let transfer = promiseTransfer {
+            transfer.ended = true
+            if let json = toJsonString(["deviceId": deviceId, "sessionId": sessionID, "batchId": transfer.batchID]) {
+                DispatchQueue.global(qos: .utility).async {
+                    json.withCString { GomtpEndDownloadBatch($0) }
+                }
+            }
+        }
+        promiseTransfer = nil
+        preparedFiles = 0
+        preparationTotal = nil
+        finishTransferRequest(errorString: errorString, completed: completed, conflict: conflict, partial: partial)
+    }
+
+    private func finishTransferRequest(errorString: String?, completed: Set<String>, conflict: Bool = false,
+                                       partial: PartialDownloadError? = nil) {
+        isPreparingDownload = false
         cancellationRequested = false
+        uploadInput = nil
+        pendingUploadConfirmation = nil
         downloadRequestJSON = nil
+        promiseDestinations = nil
         downloadRetryConfirmed = false
         pendingDownloadConfirmation = nil
         endSecurityScopedAccess()
         guard let completion = transferCompletion else { return }
         transferCompletion = nil
-        if let errorString {
+        if let partial {
+            completion(partial, completed)
+        } else if conflict {
+            completion(CocoaError(.fileWriteFileExists), completed)
+        } else if let errorString {
             completion(NSError(domain: "MTPManager.Transfer", code: 3, userInfo: [
                 NSLocalizedDescriptionKey: errorString
-            ]))
+            ]), completed)
         } else {
-            completion(nil)
+            completion(nil, completed)
         }
     }
     
+    private func clearWalkState() {
+        sessionReplaced = false
+        queuedTransferFailure = nil
+        confirmedDirectory = nil
+        walkPath = nil
+        pendingRootReload = false
+        walkFallback = nil
+        pendingWalkRecovery = nil
+        retryingWalk = false
+        directoryError = nil
+        directoryWarning = nil
+    }
+
     private func invalidateCapacityRefresh() {
         requestIDs.removeValue(forKey: .capacity)
         capacityRefreshContext = nil

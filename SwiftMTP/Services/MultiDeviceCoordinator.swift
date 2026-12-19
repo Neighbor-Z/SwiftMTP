@@ -479,6 +479,14 @@ final class MultiDeviceCoordinator: ObservableObject {
                 }
             }
 
+            // A device can reappear with the same USB identity but a dead
+            // MTP session. Invalidate only the session probed by gomtp.
+            if let invalidated = envelope?["invalidatedSessions"] as? [String: String] {
+                for (id, session) in invalidated {
+                    connectedManagers[id]?.invalidateBackendSession(session)
+                }
+            }
+
             // Check if any managed device disappeared from the bus
             let deviceIds = Set(devices.map(\.id))
             var removedIds: [String] = []

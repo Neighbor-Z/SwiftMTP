@@ -4,10 +4,11 @@
 extern "C" {
 #endif
 
-// Matches `typedef void (* on_cb_result_t)(char*);` in `kalam.h`.
+// Matches `typedef void (* on_cb_result_t)(char*);` in `gomtp.h`.
+// JSON is borrowed until the callback returns. Copy it before dispatching.
 typedef void (*GomtpOnCbResult)(char *);
 
-// Thin wrappers around `kalam.dylib` exports.
+// Thin wrappers around `gomtp.dylib` exports.
 // We use `GomtpOnCbResult` (function pointer) instead of `on_cb_result_t*`
 // to keep the Swift callback interop straightforward.
 void GomtpFetchAvailableDevices(GomtpOnCbResult onDone);
@@ -30,6 +31,7 @@ void GomtpDownloadFiles(
     GomtpOnCbResult onProgress,
     GomtpOnCbResult onDone
 );
+void GomtpEndDownloadBatch(const char *batchJson);
 void GomtpCancelTransfer(const char *cancelTransferInputJson, GomtpOnCbResult onDone);
 void GomtpDispose(const char *deviceInputJson, GomtpOnCbResult onDone);
 

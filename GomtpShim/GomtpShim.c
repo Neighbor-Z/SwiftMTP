@@ -59,6 +59,10 @@ void GomtpDownloadFiles(
                   (on_cb_result_t *)onDone);
 }
 
+void GomtpEndDownloadBatch(const char *batchJson) {
+  EndDownloadBatch((char *)batchJson);
+}
+
 void GomtpCancelTransfer(const char *cancelTransferInputJson, GomtpOnCbResult onDone) {
   CancelTransfer((char *)cancelTransferInputJson, (on_cb_result_t *)onDone);
 }

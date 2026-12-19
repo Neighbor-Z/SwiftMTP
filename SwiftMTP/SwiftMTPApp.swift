@@ -235,16 +235,7 @@ private struct AppMenuCommands: Commands {
     }
 
     private func handleImportAction() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        panel.prompt = String(localized: "Import")
-        if panel.runModal() == .OK {
-            // Post notification to trigger import in MainView
-            let userInfo: [String: Any] = ["urls": panel.urls]
-            NotificationCenter.default.post(name: NSNotification.Name("SwiftMTPImportAction"), object: nil, userInfo: userInfo)
-        }
+        NotificationCenter.default.post(name: NSNotification.Name("SwiftMTPImportAction"), object: nil)
     }
 
     private func handleExportAction() {

@@ -49,19 +49,34 @@ struct TransferSizeInfo: Decodable {
 struct TransferResult: Decodable {
     let data: Bool?
     let canContinue: Bool?
-    let filesSent: Int64?
-    let bytesSent: Int64?
+    var filesSent: Int64?
+    var bytesSent: Int64?
     let errorType: String?
-    let error: String?
-    let issues: [TransferIssue]?
+    var error: String?
+    var issues: [TransferIssue]?
+    var completedSources: [String]? = nil
+    var sessionInvalidated: Bool? = nil
+    var backupPath: String? = nil
+    var fileConflict: Bool? = nil
+    var conflictingSources: [String]? = nil
+
+    var isPartialEnumeration: Bool { errorType == "ErrorEnumerationIncomplete" && sessionInvalidated != true }
+    var hasPartialResults: Bool { conflictingSources?.isEmpty == false || issues?.isEmpty == false }
 
     var requiresDownloadConfirmation: Bool {
         errorType == "ErrorDownloadPreflightIncomplete" && canContinue == true &&
         data == false && filesSent == 0 && bytesSent == 0
     }
 
+    // A local filename can itself contain "cancelled" or a USB error string.
+    var isLocalFailure: Bool {
+        fileConflict == true || isPartialEnumeration || errorType == "ErrorFilePermission" ||
+        errorType == "ErrorLocalFileRead" || errorType == "ErrorInvalidPath"
+    }
+
     var issueDetails: String {
-        let details = (issues ?? []).map(\.description).joined(separator: "\n")
+        var seen = Set<String>()
+        let details = (issues ?? []).map(\.description).filter { seen.insert($0).inserted }.joined(separator: "\n")
         return details.isEmpty ? (error ?? "") : details
     }
 
@@ -69,7 +84,167 @@ struct TransferResult: Decodable {
         let summary = String(format: String(localized: "Downloaded %lld files (%@)."),
                              filesSent ?? 0,
                              ByteCountFormatter.string(fromByteCount: bytesSent ?? 0, countStyle: .file))
-        return summary + "\n\n" + (error ?? "") + "\n" + issueDetails
+        var lines = [String]()
+        if let conflictingSources, !conflictingSources.isEmpty {
+            lines.append(String(localized: "A file or folder with the same name already exists."))
+            lines.append(contentsOf: conflictingSources)
+        }
+        // Go includes the first unreadable object in its summary as well as
+        // in issues. Present structured details once, retaining separate fatal errors.
+        let hasDetails = issues?.isEmpty == false
+        if errorType == "ErrorFilePermission" {
+            lines.append(String(localized: "Cannot write to the export folder. Choose another folder or check its permissions."))
+        } else if let error, !error.isEmpty, !(fileConflict == true && !lines.isEmpty),
+                  !(hasDetails && (isPartialEnumeration || requiresDownloadConfirmation)) {
+            lines.append(error)
+        }
+        if hasDetails && !lines.contains(issueDetails) { lines.append(issueDetails) }
+        return lines.isEmpty ? summary : summary + "\n\n" + lines.joined(separator: "\n")
+    }
+}
+
+/// Per-item failure after the user chose to keep readable files. Other
+/// providers from the same drag may still be waiting to deliver their URLs.
+struct PartialDownloadError: LocalizedError {
+    let message: String
+    let conflicts: [String]
+    var errorDescription: String? { message }
+    func error(for path: String) -> Error {
+        if conflicts.contains(where: { $0 == path || $0.hasPrefix(path + "/") }) {
+            return CocoaError(.fileWriteFileExists)
+        }
+        return self
+    }
+}
+
+/// One Finder drag can produce several sequential Go downloads. Only the
+/// done envelope commits counts; progress callbacks are relative to a request.
+final class PromiseTransfer {
+    let batchID = UUID().uuidString
+    var continueReadable = false
+    private var skipped: [TransferIssue] = []
+    private var hasSkippedItems: Bool { !skipped.isEmpty || !conflicts.isEmpty }
+    let preparationTotal: Int?
+    var ended = false
+    var dragAccepted = false
+    private var recordedMissing = false
+    private var requestPaths: [String] = []
+    private(set) var conflicts: [String] = []
+    private let started = ProcessInfo.processInfo.systemUptime
+    private var remaining: Int
+    private var remainingFolders = 0
+    private var unknownSizes = 0
+    private var remainingBytes: Int64 = 0
+    private var requestFiles: Int64?
+    private var completedFiles: Int64 = 0
+    private var completedBytes: Int64 = 0
+    var requestCount: Int { requestPaths.count }
+    var isLastRequest: Bool { remaining == 0 }
+
+    init(files: [MTPFile]) {
+        remaining = files.count
+        preparationTotal = files.contains(where: \.isDirectory) ? nil : files.count
+        for file in files { countRemaining(file, by: 1) }
+    }
+
+    private func countRemaining(_ file: MTPFile, by delta: Int) {
+        if file.isDirectory { remainingFolders += delta }
+        else if !file.sizeKnown { unknownSizes += delta }
+        else { remainingBytes += Int64(delta) * file.size }
+    }
+
+    func begin(_ files: [MTPFile]) {
+        requestPaths = files.map(\.path)
+        remaining -= files.count
+        for file in files { countRemaining(file, by: -1) }
+        requestFiles = files.contains(where: \.isDirectory) ? nil : Int64(files.count)
+    }
+
+    // A rejected URL never enters begin(_:), but still resolves one promise.
+    func reject(_ file: MTPFile, error: Error) {
+        remaining -= 1
+        countRemaining(file, by: -1)
+        skipped.append(TransferIssue(objectId: nil, parentId: nil, parentPath: nil,
+                                     operation: nil, reason: "\(file.path) — \(error.localizedDescription)"))
+    }
+
+    func recordCancelledPromises() {
+        guard remaining > 0 else { return }
+        let message = String(format: String(localized: "Cancelled items (%d)"), remaining)
+        skipped.append(TransferIssue(objectId: nil, parentId: nil, parentPath: nil, operation: nil, reason: message))
+    }
+
+    func recordMissingPromises() {
+        guard remaining > 0, !recordedMissing else { return }
+        recordedMissing = true
+        let message = String(format: String(localized: "Items Finder did not request (%d)"), remaining)
+        skipped.append(TransferIssue(objectId: nil, parentId: nil, parentPath: nil, operation: nil, reason: message))
+    }
+
+    func recordPartialResults(_ result: TransferResult, completed: Set<String>) {
+        if let paths = result.conflictingSources, !paths.isEmpty {
+            conflicts.append(contentsOf: paths)
+        } else if result.fileConflict == true {
+            conflicts.append(contentsOf: requestPaths.filter { !completed.contains($0) })
+        }
+        if let issues = result.issues, !issues.isEmpty {
+            skipped.append(contentsOf: issues)
+        } else if result.isPartialEnumeration, let message = result.error {
+            skipped.append(TransferIssue(objectId: nil, parentId: nil, parentPath: nil, operation: nil, reason: message))
+        }
+    }
+
+    func stoppedSummary(preflight: TransferResult?) -> String? {
+        if let preflight { recordPartialResults(preflight, completed: []) }
+        let cancelled = remaining + (preflight == nil ? 0 : requestCount)
+        guard hasSkippedItems || completedFiles > 0 || completedBytes > 0 else { return nil }
+        let reason = !recordedMissing && cancelled > 0
+            ? String(format: String(localized: "Cancelled items (%d)"), cancelled) : nil
+        return TransferResult(data: false, canContinue: nil, filesSent: completedFiles,
+                              bytesSent: completedBytes, errorType: nil, error: reason, issues: skipped,
+                              conflictingSources: conflicts).failureSummary
+    }
+
+    func progress(_ current: TransferProgressData?) -> TransferProgressData {
+        let sent = completedFiles + (current?.filesSent ?? 0)
+        // A retry without preflight reports zero for an unscanned folder.
+        let scanned = current?.totalFiles.flatMap { $0 > 0 ? $0 : nil }
+        let total = preparationTotal.map(Int64.init) ?? (remainingFolders == 0 ? (requestFiles ?? scanned).map {
+            completedFiles + $0 + Int64(remaining)
+        } : nil)
+        let bulk = current?.bulkFileSize
+        let bytes = completedBytes + (bulk?.sent ?? 0)
+        // Prefer Go's validated sizes for the active request. Only future
+        // items use the browser's estimates, never a directory's own size.
+        let known = !hasSkippedItems && remainingFolders == 0 && unknownSizes == 0 && (current == nil || bulk?.isTotalKnown == true)
+        let size = known ? completedBytes + (bulk?.total ?? 0) + remainingBytes : nil
+        let filePercent = total.flatMap { $0 > 0 ? 100 * Float(sent) / Float($0) : nil }
+        let percent = size.flatMap { $0 > 0 ? 100 * Float(bytes) / Float($0) : filePercent }
+        return TransferProgressData(
+            fullPath: current?.fullPath, name: current?.name,
+            elapsedTime: Int64((ProcessInfo.processInfo.systemUptime - started) * 1000),
+            speed: current?.speed, totalFiles: total, totalDirectories: current?.totalDirectories,
+            filesSent: sent, filesSentProgress: filePercent, activeFileSize: current?.activeFileSize,
+            bulkFileSize: TransferSizeInfo(total: size, sent: bytes, progress: percent, totalKnown: known),
+            status: isLastRequest && !hasSkippedItems ? current?.status : "InProgress")
+    }
+
+    func commit(_ result: TransferResult, previous: TransferStatistics?) -> TransferStatistics {
+        completedFiles += result.filesSent ?? requestFiles ?? 0
+        completedBytes += result.bytesSent ?? 0
+        requestFiles = 0
+        // Keep the last filename and speed across the gap. A short download
+        // may have completed without a final progress callback.
+        if !hasSkippedItems, let previous, previous.progressData.filesSent == completedFiles,
+           previous.progressData.bulkFileSize?.sent == completedBytes { return previous }
+        return TransferStatistics(progressData: progress(nil))
+    }
+
+    func includePreviousResults(in result: inout TransferResult) {
+        if !conflicts.isEmpty { result.conflictingSources = conflicts }
+        if !skipped.isEmpty { result.issues = skipped }
+        result.filesSent = completedFiles + (result.filesSent ?? 0)
+        result.bytesSent = completedBytes + (result.bytesSent ?? 0)
     }
 }
 
@@ -81,6 +256,7 @@ struct TransferIssue: Decodable {
     let reason: String?
 
     var description: String {
+        if objectId == nil, operation == nil { return reason ?? "" }
         let location = parentPath ?? parentId.map { "parent #\($0)" } ?? ""
         let handle = objectId.map { "#\($0)" } ?? "?"
         return "\(location) [\(handle), \(operation ?? "")] \(reason ?? "")"

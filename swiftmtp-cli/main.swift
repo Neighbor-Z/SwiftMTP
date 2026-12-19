@@ -262,22 +262,6 @@ class CLIMTPClient {
         }
     }
     
-    static func remoteExists(deviceId: String, storageId: Int, directory: String, name: String) -> Bool? {
-        let path = (directory as NSString).appendingPathComponent(name)
-        let input: [String: Any] = ["deviceId": deviceId, "storageId": storageId, "files": [path]]
-        guard let json = toJson(input) else { return nil }
-        let sem = DispatchSemaphore(value: 0)
-        CallbackState.shared.semaphore = sem
-        json.withCString { GomtpFileExists($0, cbDone) }
-        sem.wait()
-        guard let result = CallbackState.shared.lastResultJson else { return nil }
-        if let error = extractError(result) {
-            print("Cannot check destination: \(error)")
-            return nil
-        }
-        return (parseEnvelopeData(result) as? [[String: Any]])?.first?["exists"] as? Bool
-    }
-
     static func walk(deviceId: String, storageId: Int, path: String) -> [GomtpWalkFileInfo]? {
         let input: [String: Any] = [
             "deviceId": deviceId,
@@ -305,14 +289,21 @@ class CLIMTPClient {
         return parseResponseData(result, as: [GomtpWalkFileInfo].self) ?? []
     }
     
-    static func pull(deviceId: String, storageId: Int, sources: [String], destination: String) -> Bool {
+    static func pull(deviceId: String, storageId: Int, source: String, destination: String) -> Bool {
+        let directory = URL(fileURLWithPath: destination, isDirectory: true).standardizedFileURL
         var input: [String: Any] = [
-            "deviceId": deviceId,
-            "storageId": storageId,
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": true
+            "deviceId": deviceId, "storageId": storageId, "sources": [source],
+            "destination": directory.path, "preprocessFiles": true
         ]
+        let name = (source as NSString).lastPathComponent
+        let output = directory.appendingPathComponent(name).path
+        if !["", ".", "..", "/"].contains(name), FileManager.default.fileExists(atPath: output) {
+            print("Replace or merge \(output.debugDescription)? [y/N] ", terminator: "")
+            fflush(stdout)
+            guard let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  answer == "y" || answer == "yes" else { return false }
+            input["replaceSources"] = [source]
+        }
         // Only a zero-transfer preflight rejection may be retried after explicit consent.
         for attempt in 0...1 {
             guard let jsonStr = toJson(input) else { return false }
@@ -355,31 +346,38 @@ class CLIMTPClient {
     }
     
     static func push(deviceId: String, storageId: Int, sources: [String], destination: String) -> Bool {
-        let input: [String: Any] = [
-            "deviceId": deviceId,
-            "storageId": storageId,
-            "sources": sources,
-            "destination": destination,
-            "preprocessFiles": true
+        var input: [String: Any] = [
+            "deviceId": deviceId, "storageId": storageId, "sources": sources,
+            "destination": destination, "preprocessFiles": true
         ]
-        
-        guard let jsonStr = toJson(input) else { return false }
-        
-        let sem = DispatchSemaphore(value: 0)
-        CallbackState.shared.semaphore = sem
-        jsonStr.withCString { ptr in
-            GomtpUploadFiles(ptr, cbPreprocess, cbProgress, cbDone)
+        while let json = toJson(input) {
+            let sem = DispatchSemaphore(value: 0)
+            CallbackState.shared.semaphore = sem
+            json.withCString { GomtpUploadFiles($0, nil, cbProgress, cbDone) }
+            sem.wait()
+            guard let result = CallbackState.shared.lastResultJson,
+                  let body = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any] else { return false }
+            if body["data"] as? Bool == true, extractError(result) == nil { return true }
+            guard body["errorType"] as? String == "ErrorUploadConflict",
+                  body["sessionInvalidated"] as? Bool != true, body["data"] as? Bool == false,
+                  body["filesSent"] as? Int64 == 0, body["bytesSent"] as? Int64 == 0,
+                  let conflicts = body["uploadConflicts"] as? [[String: Any]], !conflicts.isEmpty else {
+                print("Error importing: \(extractError(result) ?? "Invalid upload response")")
+                return false
+            }
+            for conflict in conflicts {
+                guard let path = conflict["path"] as? String, let name = conflict["name"] as? String else { return false }
+                print("  \(path.debugDescription) (\(name.debugDescription))")
+            }
+            print("Replace files and merge directories listed above? [y/N] ", terminator: "")
+            fflush(stdout)
+            guard let answer = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  answer == "y" || answer == "yes" else { return false }
+            input["approvedConflicts"] = conflicts
         }
-        sem.wait()
-        
-        guard let result = CallbackState.shared.lastResultJson else { return false }
-        if let err = extractError(result) {
-            print("Error importing: \(err)")
-            return false
-        }
-        return true
+        return false
     }
-    
+
     static func delete(deviceId: String, storageId: Int, files: [String]) -> Bool {
         let input: [String: Any] = [
             "deviceId": deviceId,
@@ -791,28 +789,8 @@ class InteractiveShell {
         let remote = resolvePath(args[1])
         let local = NSString(string: args[2]).expandingTildeInPath
         
-        let remoteName = remote.components(separatedBy: "/").last ?? ""
-        var localDestination = local
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: local, isDirectory: &isDir) {
-            if isDir.boolValue {
-                localDestination = (local as NSString).appendingPathComponent(remoteName)
-            }
-        }
-        
-        if FileManager.default.fileExists(atPath: localDestination) {
-            print("pull: '\(localDestination)' already exists locally. Overwrite? [y/n]: ", terminator: "")
-            fflush(stdout)
-            if let response = readLine(), response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "y" {
-                // proceed
-            } else {
-                print("Aborted.")
-                return
-            }
-        }
-        
         print("Pulling \(remote) to \(local)...")
-        if CLIMTPClient.pull(deviceId: deviceId, storageId: storageId, sources: [remote], destination: local) {
+        if CLIMTPClient.pull(deviceId: deviceId, storageId: storageId, source: remote, destination: local) {
             print("\nPull complete.")
         } else {
             print("\nPull failed.")
@@ -826,21 +804,6 @@ class InteractiveShell {
         }
         let local = NSString(string: args[1]).expandingTildeInPath
         let remote = resolvePath(args[2])
-        
-        let localName = URL(fileURLWithPath: local).lastPathComponent
-        guard let exists = CLIMTPClient.remoteExists(deviceId: deviceId, storageId: storageId, directory: remote, name: localName) else {
-            return
-        }
-        if exists {
-            print("push: '\(localName)' already exists in '\(remote)'. Overwrite? [y/n]: ", terminator: "")
-            fflush(stdout)
-            if let response = readLine(), response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "y" {
-                // proceed
-            } else {
-                print("Aborted.")
-                return
-            }
-        }
         
         print("Pushing \(local) to \(remote)...")
         if CLIMTPClient.push(deviceId: deviceId, storageId: storageId, sources: [local], destination: remote) {
@@ -1066,7 +1029,7 @@ func printUsage() {
 
 func printVersion() {
     print("SwiftMTP App    v1.4.0")
-    print("swiftmtp-cli    v0.1.3")
+    print("swiftmtp-cli    v0.2.0")
     
     var sysinfo = utsname()
     uname(&sysinfo)
@@ -1218,34 +1181,12 @@ func main() {
         let remotePath = args[4]
         let localPath = NSString(string: args[5]).expandingTildeInPath
         
-        let remoteName = remotePath.components(separatedBy: "/").last ?? ""
-        var localDestination = localPath
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: localPath, isDirectory: &isDir) {
-            if isDir.boolValue {
-                localDestination = (localPath as NSString).appendingPathComponent(remoteName)
-            }
-        }
-        
-        if FileManager.default.fileExists(atPath: localDestination) {
-            print("pull: '\(localDestination)' already exists locally. Overwrite? [y/n]: ", terminator: "")
-            fflush(stdout)
-            if let response = readLine(), response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "y" {
-                // proceed
-            } else {
-                print("Aborted.")
-                exit(1)
-            }
-        }
-        
         if !CLIMTPClient.initialize(deviceId: deviceId) { exit(1) }
-        if CLIMTPClient.pull(deviceId: deviceId, storageId: storageId, sources: [remotePath], destination: localPath) {
-            print("Pull complete.")
-        } else {
-            print("Pull failed.")
-        }
+        let success = CLIMTPClient.pull(deviceId: deviceId, storageId: storageId, source: remotePath, destination: localPath)
         CLIMTPClient.dispose(deviceId: deviceId)
-        
+        print(success ? "Pull complete." : "Pull failed.")
+        if !success { exit(1) }
+
     case "push":
         if args.count < 6 {
             print("Usage: swiftmtp-cli push <deviceId> <storageId> <localPath> <remotePath>")
@@ -1258,29 +1199,10 @@ func main() {
         
         if !CLIMTPClient.initialize(deviceId: deviceId) { exit(1) }
         
-        let localName = URL(fileURLWithPath: localPath).lastPathComponent
-        guard let exists = CLIMTPClient.remoteExists(deviceId: deviceId, storageId: storageId, directory: remotePath, name: localName) else {
-            CLIMTPClient.dispose(deviceId: deviceId)
-            exit(1)
-        }
-        if exists {
-            print("push: '\(localName)' already exists in '\(remotePath)'. Overwrite? [y/n]: ", terminator: "")
-            fflush(stdout)
-            if let response = readLine(), response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "y" {
-                // proceed
-            } else {
-                print("Aborted.")
-                CLIMTPClient.dispose(deviceId: deviceId)
-                exit(1)
-            }
-        }
-        
-        if CLIMTPClient.push(deviceId: deviceId, storageId: storageId, sources: [localPath], destination: remotePath) {
-            print("Push complete.")
-        } else {
-            print("Push failed.")
-        }
+        let success = CLIMTPClient.push(deviceId: deviceId, storageId: storageId, sources: [localPath], destination: remotePath)
         CLIMTPClient.dispose(deviceId: deviceId)
+        print(success ? "Push complete." : "Push failed.")
+        if !success { exit(1) }
         
     case "rm":
         var offset = 0

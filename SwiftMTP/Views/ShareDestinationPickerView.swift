@@ -52,6 +52,9 @@ struct ShareDestinationPickerView: View {
                 waitingForDeviceView
             } else {
                 // Column-style directory browser
+                if let error = manager.directoryError {
+                    Text(error).font(.caption).foregroundStyle(.red).padding(.top, 8)
+                }
                 columnBrowserSection
                 
                 Divider()
@@ -111,6 +114,10 @@ struct ShareDestinationPickerView: View {
         guard let columnIndex = pendingColumnLoad else { return }
         // Don't capture while still loading — wait for the walk to fully complete.
         guard !manager.isLoading else { return }
+        guard manager.directoryError == nil, isDeviceReady else {
+            pendingColumnLoad = nil
+            return
+        }
         
         let loadedFiles = manager.sortedFiles
         pendingColumnLoad = nil
@@ -138,7 +145,7 @@ struct ShareDestinationPickerView: View {
     }
 
     private func initializeRootColumn() {
-        if manager.currentPath == "/" && !manager.sortedFiles.isEmpty {
+        if manager.canWrite(to: "/") && !manager.sortedFiles.isEmpty {
             // Best case: manager is already at root with loaded files. Zero walks.
             columnDirectories = [manager.sortedFiles]
             columnSelections = [nil]
@@ -486,7 +493,8 @@ struct ShareDestinationPickerView: View {
                 onConfirm(pendingURLs, selectedPath)
             }
             .keyboardShortcut(.return, modifiers: [])
-            .disabled(!isDeviceReady || !hasInitiallyLoaded || manager.isLoading || pendingColumnLoad != nil)
+            .disabled(!isDeviceReady || !hasInitiallyLoaded || manager.isLoading ||
+                      manager.directoryError != nil || pendingColumnLoad != nil || !manager.canWrite(to: selectedPath))
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
@@ -522,6 +530,7 @@ struct ShareDestinationPickerView: View {
     }
     
     private func selectItem(_ file: MTPFile, at columnIndex: Int) {
+        guard pendingColumnLoad == nil, !manager.isLoading else { return }
         let keepCount = columnIndex + 1
         columnDirectories = Array(columnDirectories.prefix(keepCount))
         columnSelections = Array(columnSelections.prefix(keepCount))
@@ -551,7 +560,7 @@ struct ShareDestinationPickerView: View {
     }
     
     private func handleNavigation(_ direction: MoveCommandDirection) {
-        guard !columnDirectories.isEmpty else { return }
+        guard !columnDirectories.isEmpty, pendingColumnLoad == nil, !manager.isLoading else { return }
         
         if activeColumnIndex >= columnDirectories.count {
             activeColumnIndex = columnDirectories.count - 1
@@ -593,6 +602,9 @@ struct ShareDestinationPickerView: View {
                 columnSelections = Array(columnSelections.prefix(keepCount))
                 
                 updateSelectedPath()
+                if !manager.canWrite(to: selectedPath) {
+                    loadColumn(path: selectedPath, forColumnIndex: activeColumnIndex + 1)
+                }
             }
             
         case .right:

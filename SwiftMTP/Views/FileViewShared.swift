@@ -181,15 +181,14 @@ final class FileViewAlertState: ObservableObject {
     @Published var isShowingNewFolderDialog = false
     @Published var isShowingRenameDialog = false
     @Published var showError = false
-    @Published var isShowingReplaceAlert = false
     @Published var newFolderName = "Untitled Folder"
     @Published var fileToRename: MTPFile?
     @Published var newFileName = ""
     @Published var urls: [URL] = []
-    @Published var pendingUploadURLs: [URL] = []
     @Published var isShowingExportReplaceAlert = false
     @Published var pendingExportDestinationURL: URL?
     @Published var pendingExportFiles: [MTPFile] = []
+    var replaceSources: [String] = []
 
     var sheetController: NSWindowController?
 
@@ -200,6 +199,9 @@ final class FileViewAlertState: ObservableObject {
             return
         }
 
+        let revision = manager.connectionRevision
+        let storageID = manager.selectedStorage?.id
+        let destination = manager.currentPath
         let contentView = ImportDialogContent(
             urls: urls,
             onCancel: { [weak self] in
@@ -209,7 +211,10 @@ final class FileViewAlertState: ObservableObject {
             },
             onConfirm: { [weak self] in
                 guard let self = self else { return }
-                manager.upload(sourceURLs: self.urls)
+                if manager.connectionRevision != revision || manager.selectedStorage?.id != storageID ||
+                    !manager.currentPath.utf8.elementsEqual(destination.utf8) || !manager.upload(sourceURLs: self.urls) {
+                    self.showError = true
+                }
                 self.urls.removeAll()
                 DispatchQueue.main.async {
                     self.closeImportSheet()
@@ -247,11 +252,7 @@ final class FileViewAlertState: ObservableObject {
             showError = true
             return
         }
-        if manager.hasConflictingItems(for: droppedURLs) {
-            pendingUploadURLs = droppedURLs
-            isShowingReplaceAlert = true
-            return
-        }
+        guard manager.canModifyDirectory else { showError = true; return }
         urls = droppedURLs
         showImportSheet(using: manager)
     }
@@ -263,7 +264,8 @@ final class FileViewAlertState: ObservableObject {
         panel.canChooseDirectories = true
         panel.prompt = String(localized: "Export Here")
         if panel.runModal() == .OK, let url = panel.url {
-            if hasExportConflicts(files: files, destinationURL: url) {
+            replaceSources = MTPManager.existingSources(files, in: url)
+            if !replaceSources.isEmpty {
                 pendingExportFiles = files
                 pendingExportDestinationURL = url
                 isShowingExportReplaceAlert = true
@@ -273,15 +275,6 @@ final class FileViewAlertState: ObservableObject {
         }
     }
 
-    func hasExportConflicts(files: [MTPFile], destinationURL: URL) -> Bool {
-        for file in files {
-            let targetURL = destinationURL.appendingPathComponent(file.name)
-            if FileManager.default.fileExists(atPath: targetURL.path) {
-                return true
-            }
-        }
-        return false
-    }
 }
 
 // MARK: - FileViewAlertsModifier
@@ -321,22 +314,11 @@ struct FileViewAlertsModifier: ViewModifier {
             } message: {
                 Text("path issue")
             }
-            .alert(String(localized: "Replace and merge the existing items?"), isPresented: $alertState.isShowingReplaceAlert) {
-                Button(String(localized: "Replace")) {
-                    guard !alertState.pendingUploadURLs.isEmpty else { return }
-                    alertState.urls = alertState.pendingUploadURLs
-                    alertState.pendingUploadURLs.removeAll()
-                    alertState.showImportSheet(using: manager)
-                }
-                Button("Cancel", role: .cancel) {
-                    alertState.pendingUploadURLs.removeAll()
-                }
-            }
             .alert(String(localized: "Replace and merge the existing items?"), isPresented: $alertState.isShowingExportReplaceAlert) {
                 Button(String(localized: "Replace")) {
                     guard let destinationURL = alertState.pendingExportDestinationURL else { return }
                     guard !alertState.pendingExportFiles.isEmpty else { return }
-                    manager.download(files: alertState.pendingExportFiles, destinationURL: destinationURL)
+                    manager.download(files: alertState.pendingExportFiles, destinationURL: destinationURL, replacing: alertState.replaceSources)
                     alertState.pendingExportFiles.removeAll()
                     alertState.pendingExportDestinationURL = nil
                 }
@@ -452,54 +434,218 @@ enum PasteboardHelper {
 
 // MARK: - File Promise Helpers
 
-final class MTPFilePromise: NSObject {
-    let file: MTPFile
-    let batch: MTPFilePromiseBatch
-    init(file: MTPFile, batch: MTPFilePromiseBatch) { self.file = file; self.batch = batch }
+final class MTPFilePromise: NSObject, NSFilePromiseProviderDelegate {
+    private let file: MTPFile
+    private let batch: MTPFilePromiseBatch
+    private weak var manager: MTPManager?
+
+    init(file: MTPFile, batch: MTPFilePromiseBatch, manager: MTPManager) {
+        self.file = file
+        self.batch = batch
+        self.manager = manager
+    }
+
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        file.name
+    }
+
+    func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
+                             completionHandler: @escaping (Error?) -> Void) {
+        guard let manager else {
+            completionHandler(CocoaError(.userCancelled))
+            return
+        }
+        batch.write(file, to: url, manager: manager, completion: completionHandler)
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        .main
+    }
 }
 
-/// One batch per drag, retained by its providers. Main-queue callbacks never block
-/// waiting for the transfer or for the user's preflight decision on another device.
+/// The session ends when the user drops the selection. Its providers can
+/// still receive write requests afterwards, possibly one at a time.
+final class MTPFilePromiseDrag {
+    private(set) var batch = MTPFilePromiseBatch()
+    private var active: (session: ObjectIdentifier, batch: MTPFilePromiseBatch)?
+
+    func provider(for file: MTPFile, manager: MTPManager) -> NSFilePromiseProvider {
+        let type: UTType = file.isDirectory ? .folder : (UTType(filenameExtension: file.extension_) ?? .data)
+        let promise = MTPFilePromise(file: file, batch: batch, manager: manager)
+        let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: promise)
+        // AppKit holds the delegate weakly and can request the name after
+        // the view has gone away, including when flushing the pasteboard on quit.
+        provider.userInfo = promise
+        return provider
+    }
+
+    func begin(_ session: NSDraggingSession, files: [MTPFile], manager: MTPManager) {
+        batch.begin(files: files, manager: manager)
+        active = (ObjectIdentifier(session), batch)
+        batch = MTPFilePromiseBatch()
+    }
+
+    func end(_ session: NSDraggingSession, operation: NSDragOperation) {
+        guard let current = active, current.session == ObjectIdentifier(session) else { return }
+        active = nil
+        current.batch.dragEnded(accepted: !operation.isEmpty)
+    }
+}
+
+/// Coalesce the promises already supplied by Finder. It may wait for a
+/// completion before sending more, so never wait for the entire selection.
 final class MTPFilePromiseBatch {
-    var files: [MTPFile] = []
-    private var started = false
-    private var result: Result<Void, Error>?
-    private var completions: [(Error?) -> Void] = []
+    private var selection: [String: MTPFile] = [:]
+    private struct Request {
+        let file: MTPFile
+        let destination: MTPManager.PromiseDestination
+        var callbacks: [(Error?) -> Void]
+    }
 
-    func write(to destination: URL, manager: MTPManager, completion: @escaping (Error?) -> Void) {
+    private var requests: [String: Request] = [:]
+    private var pending: [String] = []
+    private var running = false
+    private struct Delivery {
+        let url: URL
+        let error: Error?
+    }
+    // Object IDs distinguish even canonically equivalent Unicode names.
+    private var deliveries: [String: Delivery] = [:]
+    private var failure: Error?
+    private weak var owner: MTPManager?
+    private var revision: Int?
+    private var storageID: String?
+    private var transfer: PromiseTransfer?
+
+    func begin(files: [MTPFile], manager: MTPManager) {
         precondition(Thread.isMainThread)
-        if let result { completion(tryError(result)); return }
-        completions.append(completion)
-        guard !started else { return }
-        started = true
-        manager.downloadPromiseBatch(files: files, to: destination) { error in
-            self.result = error.map { .failure($0) } ?? .success(())
-            let callbacks = self.completions
-            self.completions = []
-            callbacks.forEach { $0(error) }
+        owner = manager
+        revision = manager.connectionRevision
+        storageID = manager.selectedStorage?.id
+        for file in files { selection[file.id] = file }
+        transfer = PromiseTransfer(files: Array(selection.values))
+    }
+
+    deinit {
+        // Also release early if Finder discards all remaining providers.
+        if let transfer {
+            DispatchQueue.main.async { [weak owner] in
+                guard !transfer.ended else { return }
+                transfer.recordMissingPromises()
+                owner?.abandonPromiseTransfer(transfer)
+            }
         }
     }
 
-    private func tryError(_ result: Result<Void, Error>) -> Error? {
-        if case .failure(let error) = result { return error }
-        return nil
-    }
-}
-
-
-enum FilePromiseHelper {
-    static func promiseFile(for provider: NSFilePromiseProvider, in files: [MTPFile]) -> MTPFile? {
-        if let promise = provider.userInfo as? MTPFilePromise { return promise.file }
-        guard let fileID = provider.userInfo as? NSString else { return nil }
-        return files.first { $0.id == fileID as String }
-    }
-
-    static func normalizedPromiseDestination(_ url: URL) -> URL {
-        var isDirectory = ObjCBool(false)
-        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
-            return url
+    func dragEnded(accepted: Bool) {
+        guard let transfer, !transfer.ended, let owner else { return }
+        if !accepted {
+            failure = CocoaError(.userCancelled)
+            owner.cancelPromiseTransfer(transfer)
+        } else if !transfer.dragAccepted {
+            transfer.dragAccepted = true
+            if !running && pending.isEmpty { owner.waitForPromises(transfer) }
         }
-        return url.deletingLastPathComponent()
+    }
+
+    func write(_ file: MTPFile, to destination: URL, manager: MTPManager,
+               completion: @escaping (Error?) -> Void) {
+        precondition(Thread.isMainThread)
+        guard selection[file.id]?.path.utf8.elementsEqual(file.path.utf8) == true else {
+            completion(CocoaError(.fileWriteInvalidFileName))
+            return
+        }
+        if let delivery = deliveries[file.id] {
+            completion(delivery.url == destination ? delivery.error : CocoaError(.fileWriteFileExists))
+            return
+        }
+        if let failure { completion(failure); return }
+        guard matches(manager), let transfer, !transfer.ended else { completion(CocoaError(.userCancelled)); return }
+        if let request = requests[file.id] {
+            guard request.destination.url == destination else { completion(CocoaError(.fileWriteFileExists)); return }
+            requests[file.id]?.callbacks.append(completion)
+            return
+        }
+        manager.promiseQueued(transfer)
+        guard destination.isFileURL, !file.name.isEmpty, file.name != ".", file.name != "..", !file.name.contains("/") else {
+            let error = CocoaError(.fileWriteInvalidFileName)
+            deliveries[file.id] = Delivery(url: destination, error: error)
+            transfer.reject(file, error: error)
+            completion(error)
+            if !running && pending.isEmpty { manager.waitForPromises(transfer) }
+            return
+        }
+        requests[file.id] = Request(file: file, destination: .init(destination), callbacks: [completion])
+        pending.append(file.id)
+        schedule(manager)
+    }
+
+    private func matches(_ manager: MTPManager) -> Bool {
+        owner === manager && revision == manager.connectionRevision && storageID == manager.selectedStorage?.id
+    }
+
+    private func schedule(_ manager: MTPManager) {
+        guard !running, !pending.isEmpty else { return }
+        running = true
+        DispatchQueue.main.async { [self] in
+            // Swift String keys compare canonically equivalent spellings equal.
+            // Preserve byte-distinct device paths across the path-keyed JSON API.
+            var paths = Set<String>()
+            // Keep a repeated Finder URL out of the same preflight so it
+            // cannot reject the other, unrelated promises in this request.
+            var destinations = Set<String>()
+            let ids = pending.filter { id in
+                guard let item = requests[id] else { return false }
+                let destination = item.destination.url.standardizedFileURL.path
+                guard !paths.contains(item.file.path), !destinations.contains(destination) else { return false }
+                paths.insert(item.file.path)
+                destinations.insert(destination)
+                return true
+            }
+            let selected = Set(ids)
+            pending.removeAll { selected.contains($0) }
+            guard failure == nil, matches(manager), let transfer else {
+                finish(ids, manager: manager, error: CocoaError(.userCancelled), completed: [])
+                return
+            }
+            let items = ids.compactMap { requests[$0] }
+            let targets = Dictionary(uniqueKeysWithValues: items.map { ($0.file.path, $0.destination) })
+            manager.downloadPromises(files: items.map(\.file), targets: targets, transfer: transfer) { error, completed in
+                self.finish(ids, manager: manager, error: error, completed: completed)
+            }
+        }
+    }
+
+    private func finish(_ ids: [String], manager: MTPManager, error: Error?, completed: Set<String>) {
+        let conflict = (error as? CocoaError)?.code == .fileWriteFileExists
+        var resolved = ids
+        if let error, !conflict, !(error is PartialDownloadError) {
+            failure = error
+            resolved += pending
+            pending.removeAll()
+            if let transfer { manager.abandonPromiseTransfer(transfer) }
+        }
+        let attempted = Set(ids)
+        for id in resolved {
+            guard let request = requests.removeValue(forKey: id) else { continue }
+            let failure = (error as? PartialDownloadError)?.error(for: request.file.path) ?? error
+            let itemError = attempted.contains(id) && completed.contains(request.file.path) ? nil : failure
+            deliveries[id] = Delivery(url: request.destination.url, error: itemError)
+            request.callbacks.forEach { $0(itemError) }
+        }
+        running = false
+        if deliveries.count == selection.count {
+            if failure == nil && deliveries.values.allSatisfy({ $0.error == nil }) {
+                manager.notifyTransferComplete(uploading: false)
+            }
+        }
+        // A completion can synchronously reject the very last URL. In that
+        // case Go finished before the batch knew that it was the last request.
+        if pending.isEmpty, failure == nil, let transfer {
+            manager.waitForPromises(transfer)
+        } else {
+            schedule(manager)
+        }
     }
 }
 

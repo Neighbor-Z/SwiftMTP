@@ -28,3 +28,15 @@ struct MTPDeviceInfo: Codable, Identifiable, Hashable {
         return "\(model)"
     }
 }
+
+// USB descriptors may be absent. gomtp omits empty strings from discovery.
+extension MTPDeviceInfo {
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        vendorId = try fields.decode(UInt16.self, forKey: .vendorId)
+        productId = try fields.decode(UInt16.self, forKey: .productId)
+        serialNumber = try fields.decodeIfPresent(String.self, forKey: .serialNumber) ?? ""
+        manufacturer = try fields.decodeIfPresent(String.self, forKey: .manufacturer) ?? ""
+        model = try fields.decodeIfPresent(String.self, forKey: .model) ?? ""
+    }
+}

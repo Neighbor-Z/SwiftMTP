@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 import Quartz
 import QuickLookUI
 
@@ -324,7 +323,6 @@ private struct FileIconCollectionRepresentable: NSViewRepresentable {
                              NSCollectionViewDataSource,
                              NSCollectionViewDelegate,
                              NSCollectionViewDelegateFlowLayout,
-                             NSFilePromiseProviderDelegate,
                              QLPreviewPanelDataSource,
                              QLPreviewPanelDelegate {
         var parent: FileIconCollectionRepresentable
@@ -338,7 +336,7 @@ private struct FileIconCollectionRepresentable: NSViewRepresentable {
         private var isSyncingSelection = false
         
         // Batch promise drag state
-        private var promiseBatch = MTPFilePromiseBatch()
+        private let promiseDrag = MTPFilePromiseDrag()
         
         // Quick Look
         let qlHelper = QuickLookHelper()
@@ -442,37 +440,20 @@ private struct FileIconCollectionRepresentable: NSViewRepresentable {
 
         func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? {
             guard indexPath.item >= 0, indexPath.item < parent.files.count else { return nil }
-            let file = parent.files[indexPath.item]
-            let type: UTType = file.isDirectory ? .folder : (UTType(filenameExtension: file.extension_) ?? .data)
-            let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
-            provider.userInfo = MTPFilePromise(file: file, batch: promiseBatch)
-            return provider
+            return promiseDrag.provider(for: parent.files[indexPath.item], manager: parent.manager)
         }
 
         func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forItemsAt indexPaths: Set<IndexPath>) {
-            promiseBatch.files = indexPaths.sorted().compactMap { idx -> MTPFile? in
+            let promisedFiles = indexPaths.sorted().compactMap { idx -> MTPFile? in
                 guard idx.item >= 0, idx.item < parent.files.count else { return nil }
                 return parent.files[idx.item]
             }
-            promiseBatch = MTPFilePromiseBatch()
+            promiseDrag.begin(session, files: promisedFiles, manager: parent.manager)
         }
 
-        func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-            FilePromiseHelper.promiseFile(for: filePromiseProvider, in: parent.files)?.name ?? "Untitled"
-        }
-
-        func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-            guard let promise = filePromiseProvider.userInfo as? MTPFilePromise else {
-                completionHandler(NSError(domain: "MTPManager.Transfer", code: 4,
-                    userInfo: [NSLocalizedDescriptionKey: "Missing file promise batch."]))
-                return
-            }
-            promise.batch.write(to: FilePromiseHelper.normalizedPromiseDestination(url),
-                                manager: parent.manager, completion: completionHandler)
-        }
-
-        func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-            OperationQueue.main
+        func collectionView(_ collectionView: NSCollectionView, draggingSession session: NSDraggingSession,
+                            endedAt screenPoint: NSPoint, dragOperation operation: NSDragOperation) {
+            promiseDrag.end(session, operation: operation)
         }
 
         // MARK: - Drag-in (external file URLs)

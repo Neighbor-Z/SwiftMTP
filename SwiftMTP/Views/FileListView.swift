@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import UniformTypeIdentifiers
 import Quartz
 import QuickLookUI
 
@@ -255,7 +254,7 @@ private struct FileListTableRepresentable: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSFilePromiseProviderDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
         var parent: FileListTableRepresentable
         weak var tableView: NSTableView?
 
@@ -267,7 +266,7 @@ private struct FileListTableRepresentable: NSViewRepresentable {
         private var isSyncingSelection = false
         
         // Batch promise drag state
-        private var promiseBatch = MTPFilePromiseBatch()
+        private let promiseDrag = MTPFilePromiseDrag()
         
         // Quick Look
         let qlHelper = QuickLookHelper()
@@ -342,37 +341,20 @@ private struct FileListTableRepresentable: NSViewRepresentable {
 
         func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
             guard row >= 0, row < parent.files.count else { return nil }
-            let file = parent.files[row]
-            let type: UTType = file.isDirectory ? .folder : (UTType(filenameExtension: file.extension_) ?? .data)
-            let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
-            provider.userInfo = MTPFilePromise(file: file, batch: promiseBatch)
-            return provider
+            return promiseDrag.provider(for: parent.files[row], manager: parent.manager)
         }
 
         func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession, willBeginAt screenPoint: NSPoint, forRowIndexes rowIndexes: IndexSet) {
-            promiseBatch.files = rowIndexes.compactMap { idx -> MTPFile? in
+            let promisedFiles = rowIndexes.compactMap { idx -> MTPFile? in
                 guard idx >= 0, idx < parent.files.count else { return nil }
                 return parent.files[idx]
             }
-            promiseBatch = MTPFilePromiseBatch()
+            promiseDrag.begin(session, files: promisedFiles, manager: parent.manager)
         }
 
-        func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
-            FilePromiseHelper.promiseFile(for: filePromiseProvider, in: parent.files)?.name ?? "Untitled"
-        }
-
-        func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) {
-            guard let promise = filePromiseProvider.userInfo as? MTPFilePromise else {
-                completionHandler(NSError(domain: "MTPManager.Transfer", code: 4,
-                    userInfo: [NSLocalizedDescriptionKey: "Missing file promise batch."]))
-                return
-            }
-            promise.batch.write(to: FilePromiseHelper.normalizedPromiseDestination(url),
-                                manager: parent.manager, completion: completionHandler)
-        }
-
-        func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
-            OperationQueue.main
+        func tableView(_ tableView: NSTableView, draggingSession session: NSDraggingSession,
+                       endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+            promiseDrag.end(session, operation: operation)
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {

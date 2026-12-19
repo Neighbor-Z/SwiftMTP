@@ -13,14 +13,12 @@ struct MainView: View {
     @State private var newFileName = ""
     @State private var isShowingDeleteConfirmation = false
     @State private var isShowingDeviceInfo = false
-    @State private var isShowingReplaceAlert = false
     @State private var searchQuery: String = ""
     @State private var unfilteredFiles: [MTPFile]? = nil
-    @State private var pendingImportURLs: [URL] = []
     @State private var isShowingExportReplaceAlert = false
     @State private var pendingExportDestinationURL: URL?
     @State private var pendingExportFiles: [MTPFile] = []
-    @State private var isShowingFolderNotFound = false
+    @State private var replaceSources: [String] = []
     @State private var selectedFavoriteID: UUID? = nil
     @State private var isShowingGoToFolderDialog = false
     @State private var customFolderPath = ""
@@ -61,7 +59,7 @@ struct MainView: View {
     @State private var isSharePickerActive = false
     @State private var selectedShareDeviceID: String?
     @State private var pendingShareTransfer: (
-        request: ShareRequest, manager: MTPManager, storageID: String, destination: String
+        request: ShareRequest, manager: MTPManager, storageID: String, destination: String, revision: Int
     )?
     @ObservedObject private var quickActionState = QuickActionState.shared
 
@@ -124,6 +122,8 @@ struct MainView: View {
         // send the files to a different device or storage.
         guard coordinator.connectedManagers[target.deviceId] === target,
               target.connectionState.isConnected, !target.isTransferBusy, target.transferReport == nil,
+              target.connectionRevision == transfer.revision,
+              target.canWrite(to: transfer.destination),
               target.selectedStorage?.id == transfer.storageID else {
             quickActionState.requeue(transfer.request)
             presentNextShareRequest()
@@ -197,11 +197,9 @@ struct MainView: View {
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: NSNotification.Name("SwiftMTPImportAction"))
-            ) { notification in
+            ) { _ in
                 guard NSApp.mainWindow === registeredWindow else { return }
-                if let urls = notification.userInfo?["urls"] as? [URL] {
-                    handleImport(urls)
-                }
+                handleImport()
             }
             .onReceive(
                 NotificationCenter.default.publisher(
@@ -232,13 +230,6 @@ struct MainView: View {
             }
             .alert(
                 String(localized: "Replace and merge the existing items?"),
-                isPresented: $isShowingReplaceAlert
-            ) {
-                Button(String(localized: "Replace"), action: confirmImportReplace)
-                Button("Cancel", role: .cancel) { pendingImportURLs.removeAll() }
-            }
-            .alert(
-                String(localized: "Replace and merge the existing items?"),
                 isPresented: $isShowingExportReplaceAlert
             ) {
                 Button(String(localized: "Replace"), action: confirmExportReplace)
@@ -256,10 +247,13 @@ struct MainView: View {
             } message: {
                 Text("This action cannot be undone.")
             }
-            .alert(String(localized: "Folder Not Found"), isPresented: $isShowingFolderNotFound) {
+            .alert(String(localized: "Operation failed"), isPresented: Binding(
+                get: { manager.directoryError != nil && !isSharePickerActive && !manager.isTransferActive && manager.transferReport == nil },
+                set: { if !$0 { manager.directoryError = nil } }
+            )) {
                 Button(String(localized: "OK"), role: .cancel) {}
             } message: {
-                Text("The folder does not exist on this device.")
+                Text(manager.directoryError ?? "")
             }
             .alert(String(localized: "Go to Folder"), isPresented: $isShowingGoToFolderDialog) {
                 TextField(String(localized: "/path/to/folder"), text: $customFolderPath)
@@ -359,7 +353,7 @@ struct MainView: View {
                     pendingURLs: request.urls,
                     onConfirm: { _, destination in
                         guard let storage = target.selectedStorage else { return }
-                        pendingShareTransfer = (request, target, storage.id, destination)
+                        pendingShareTransfer = (request, target, storage.id, destination, target.connectionRevision)
                         activeShareRequest = nil
                     },
                     onCancel: { activeShareRequest = nil }
@@ -369,7 +363,24 @@ struct MainView: View {
             }
             .sheet(isPresented: transferOverlayBinding, onDismiss: { presentNextShareRequest() }) {
                 Group {
-                    if let confirmation = manager.pendingDownloadConfirmation {
+                    if let conflicts = manager.pendingUploadConfirmation {
+                        VStack(alignment: .leading, spacing: 16) {
+                            Text("Replace and merge the existing items?").font(.headline)
+                            ScrollView {
+                                Text(verbatim: conflicts.joined(separator: "\n"))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 200)
+                            HStack {
+                                Spacer()
+                                Button("Cancel", role: .cancel) { manager.resolveUploadConflicts(replace: false) }
+                                    .keyboardShortcut(.cancelAction)
+                                Button("Replace", role: .destructive) { manager.resolveUploadConflicts(replace: true) }
+                            }
+                        }
+                        .padding(20).frame(width: 460)
+                    } else if let confirmation = manager.pendingDownloadConfirmation {
                         VStack(alignment: .leading, spacing: 16) {
                             Text("Download scan incomplete").font(.headline)
                             Text("Some items could not be read. Continue with readable items?")
@@ -409,7 +420,10 @@ struct MainView: View {
                     } else {
                         TransferOverlay(
                             stats: manager.transferStats,
-                            isPreparing: manager.isTransferActive && manager.transferStats == nil,
+                            isPreparing: manager.isTransferActive && (manager.isPreparingDownload || manager.transferStats == nil),
+                            preparedFiles: manager.preparedFiles,
+                            preparationTotal: manager.preparationTotal,
+                            onKeepWaiting: manager.waitingForFinder ? { manager.continueWaitingForFinder() } : nil,
                             onCancel: { manager.cancelTransfer() }
                         )
                     }
@@ -485,16 +499,10 @@ struct MainView: View {
         newFileName = ""
     }
 
-    private func confirmImportReplace() {
-        guard !pendingImportURLs.isEmpty else { return }
-        manager.upload(sourceURLs: pendingImportURLs)
-        pendingImportURLs.removeAll()
-    }
-
     private func confirmExportReplace() {
         guard let destinationURL = pendingExportDestinationURL else { return }
         guard !pendingExportFiles.isEmpty else { return }
-        manager.download(files: pendingExportFiles, destinationURL: destinationURL)
+        manager.download(files: pendingExportFiles, destinationURL: destinationURL, replacing: replaceSources)
         pendingExportFiles.removeAll()
         pendingExportDestinationURL = nil
     }
@@ -507,7 +515,7 @@ struct MainView: View {
     private func goToCustomFolder() {
         let path = customFolderPath.trimmingCharacters(in: .whitespaces)
         if !path.isEmpty {
-            navigateAndHandleError(to: path)
+            manager.navigateToPath(path)
         }
         customFolderPath = ""
     }
@@ -893,14 +901,7 @@ struct MainView: View {
 
             // Import
             Button {
-                let panel = NSOpenPanel()
-                panel.canChooseFiles = true
-                panel.canChooseDirectories = true
-                panel.allowsMultipleSelection = true
-                panel.prompt = String(localized: "Import")
-                if panel.runModal() == .OK {
-                    handleImport(panel.urls)
-                }
+                handleImport()
             } label: {
                 if #available(macOS 13.0, *) {
                     Label(String(localized: "Import"), systemImage: "iphone.and.arrow.forward.inward")
@@ -909,7 +910,7 @@ struct MainView: View {
                 }
             }
             .help(String(localized: "Import files from Mac to device"))
-            .disabled(!manager.connectionState.isConnected || manager.isTransferActive)
+            .disabled(!manager.canModifyDirectory)
             
             // Export
             Button {
@@ -939,7 +940,7 @@ struct MainView: View {
                 Label("New Folder", systemImage: "folder.badge.plus")
             }
             .help(String(localized: "Create new folder"))
-            .disabled(!manager.connectionState.isConnected || manager.isTransferActive)
+            .disabled(!manager.canModifyDirectory)
             
             // Rename
             Button {
@@ -951,7 +952,7 @@ struct MainView: View {
                 Label("Rename", systemImage: "character.cursor.ibeam")
             }
             .help(String(localized: "Rename"))
-            .disabled(!manager.connectionState.isConnected || manager.isTransferActive || selectedFiles.count != 1)
+            .disabled(!manager.canModifyDirectory || selectedFiles.count != 1)
 
             // Delete
             Button {
@@ -960,7 +961,7 @@ struct MainView: View {
                 Label("Delete", systemImage: "trash")
             }
             .help(String(localized: "Delete selected items"))
-            .disabled(selectedFiles.isEmpty || !manager.connectionState.isConnected || manager.isTransferActive)
+            .disabled(selectedFiles.isEmpty || !manager.canModifyDirectory)
 
             Spacer(minLength: 12)
 
@@ -1065,19 +1066,26 @@ struct MainView: View {
         manager.selectStorage(storage.id)
     }
 
-    private func handleImport(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        if manager.hasConflictingItems(for: urls) {
-            pendingImportURLs = urls
-            isShowingReplaceAlert = true
-            return
-        }
-        manager.upload(sourceURLs: urls)
+    private func handleImport() {
+        guard manager.canModifyDirectory else { return }
+        let target = manager
+        let revision = target.connectionRevision
+        let storage = target.selectedStorage?.id
+        let path = target.currentPath
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = String(localized: "Import")
+        guard panel.runModal() == .OK, target === manager, target.connectionRevision == revision,
+              target.selectedStorage?.id == storage, target.currentPath.utf8.elementsEqual(path.utf8) else { return }
+        target.upload(sourceURLs: panel.urls)
     }
 
     private func handleExport(destinationURL: URL, files: [MTPFile]) {
         guard !files.isEmpty else { return }
-        if hasExportConflicts(files: files, destinationURL: destinationURL) {
+        replaceSources = MTPManager.existingSources(files, in: destinationURL)
+        if !replaceSources.isEmpty {
             pendingExportFiles = files
             pendingExportDestinationURL = destinationURL
             isShowingExportReplaceAlert = true
@@ -1086,49 +1094,8 @@ struct MainView: View {
         manager.download(files: files, destinationURL: destinationURL)
     }
 
-    private func hasExportConflicts(files: [MTPFile], destinationURL: URL) -> Bool {
-        for file in files {
-            let targetURL = destinationURL.appendingPathComponent(file.name)
-            if FileManager.default.fileExists(atPath: targetURL.path) {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Navigates to a specific path. If the folder doesn't exist on the device,
-    /// the walk callback will return an error which triggers connectionState → .error.
-    /// We detect this pattern and show the "Folder Not Found" alert instead.
-    private func navigateAndHandleError(to path: String) {
-        guard manager.connectionState.isConnected else { return }
-        guard manager.selectedStorage != nil else { return }
-
-        // Remember the original state so we can restore it if navigation fails
-        let previousPath = manager.currentPath
-
-        manager.navigateToPath(path)
-
-        // After a short delay, check if loading resulted in an error
-        // (e.g. the path doesn't exist on the device)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            let hasError = manager.errorMessage != nil || (manager.connectionState.device == nil)
-            var isErrorState = false
-            if case .error = manager.connectionState {
-                isErrorState = true
-            }
-            if hasError || isErrorState {
-                // The walk failed — likely the folder doesn't exist.
-                // The MTP session gets broken upon accessing a missing directory.
-                // We must reconnect the device and navigate to the previous secure path.
-                manager.reconnectAndRestore(to: previousPath)
-                manager.errorMessage = nil
-                isShowingFolderNotFound = true
-            }
-        }
-    }
-
     private func handleFavoriteTap(_ item: FavoriteItem) {
-        navigateAndHandleError(to: item.path)
+        manager.navigateToPath(item.path)
     }
 
     // MARK: – AI Natural Language Search Result Handler
@@ -1518,9 +1485,18 @@ private struct InfoRow: View {
 private struct TransferOverlay: View {
     let stats: TransferStatistics?
     let isPreparing: Bool
+    var preparedFiles = 0
+    var preparationTotal: Int?
+    var onKeepWaiting: (() -> Void)? = nil
     var onCancel: (() -> Void)? = nil
 
+    private var preparationFraction: Double? {
+        guard let preparationTotal, preparationTotal > 0, preparedFiles > 0 else { return nil }
+        return min(1, Double(preparedFiles) / Double(preparationTotal))
+    }
+
     private var currentFileName: String {
+        if onKeepWaiting != nil { return String(localized: "Waiting for Finder…") }
         if isPreparing {
             return String(localized: "Preparing transfer…")
         }
@@ -1528,7 +1504,12 @@ private struct TransferOverlay: View {
     }
 
     private var filesProgressText: String {
-        isPreparing ? " " : (stats?.filesProgressString ?? "")
+        guard isPreparing else { return stats?.filesProgressString ?? "" }
+        guard preparedFiles > 0 else { return " " }
+        if let preparationTotal {
+            return String(format: String(localized: "%d of %d files"), preparedFiles, preparationTotal)
+        }
+        return String(format: String(localized: "%lld files scanned"), Int64(preparedFiles))
     }
 
     private var speedText: String {
@@ -1548,7 +1529,7 @@ private struct TransferOverlay: View {
 
     private var progressText: String {
         if isPreparing {
-            return "\(0.formatted(.percent))"
+            return preparationFraction?.formatted(.percent.precision(.fractionLength(0))) ?? "—"
         }
         guard let progress = stats?.overallProgress else { return "—" }
         return progress.formatted(.percent.precision(.fractionLength(0)))
@@ -1558,16 +1539,19 @@ private struct TransferOverlay: View {
         VStack(alignment: .leading, spacing: 12) {
             Text(currentFileName)
                 .font(.system(size: 13, weight: .medium))
+            if let onKeepWaiting {
+                HStack {
+                    Text("The transfer will end if Finder sends no more files.")
+                    Button("Keep Waiting", action: onKeepWaiting)
+                }
+                .font(.caption)
+                .frame(width: 360)
+            }
                 
             HStack(spacing: 8) {
                 Group {
-                    if isPreparing || stats?.overallProgress == nil {
-                        ProgressView()
-                            .progressViewStyle(.linear)
-                    } else {
-                        ProgressView(value: stats?.overallProgress)
-                            .progressViewStyle(.linear)
-                    }
+                    ProgressView(value: isPreparing ? preparationFraction : stats?.overallProgress)
+                        .progressViewStyle(.linear)
                 }
                 .frame(width: 336)
                 
