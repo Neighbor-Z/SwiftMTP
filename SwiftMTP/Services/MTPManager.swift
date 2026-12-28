@@ -56,6 +56,7 @@ final class MTPManager: ObservableObject {
     private enum RequestChannel { case operation, walk, capacity, cancel }
     private var requestIDs: [RequestChannel: String] = [:]
     private var sessionID = UUID().uuidString
+    private let liveActivityOwnerID = UUID().uuidString
     private var disconnectAfterConnect = false
     private var cancellationRequested = false
     private var pendingStorageID: String?
@@ -216,6 +217,50 @@ final class MTPManager: ObservableObject {
         
         usbMonitor?.stopMonitoring()
         usbMonitor = nil
+
+        let ownerID = liveActivityOwnerID
+        if !deviceId.isEmpty {
+            DispatchQueue.main.async {
+                if #available(macOS 27.3, *) {
+                    MainActor.assumeIsolated {
+                        TransferLiveActivityController.shared.end(ownerID: ownerID, clearRealTransferTracking: true)
+                    }
+                }
+            }
+        }
+    }
+
+    // Only progress and committed Finder results supply fresh stats. A new request
+    // may still have the previous request's transferStats while it is preparing.
+    private func syncLiveActivity(stats: TransferStatistics? = nil) {
+        guard !deviceId.isEmpty else { return }
+        guard #available(macOS 27.3, *) else { return }
+        let isActive = isTransferActive
+            && (operation == .downloading || operation == .uploading)
+            && pendingDownloadConfirmation == nil
+            && pendingUploadConfirmation == nil
+        let ownerID = liveActivityOwnerID
+        let deviceID = self.deviceId
+        let deviceName = connectionState.device?.name ?? deviceDisplayName
+        let apply = { [weak self] in
+            MainActor.assumeIsolated {
+                TransferLiveActivityController.shared.synchronize(
+                    ownerID: ownerID,
+                    deviceID: deviceID,
+                    deviceName: deviceName,
+                    isActive: isActive,
+                    stats: stats,
+                    onCancel: { [weak self] in
+                        self?.cancelTransfer()
+                    }
+                )
+            }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
     
     // MARK: – Callback handlers
@@ -250,6 +295,7 @@ final class MTPManager: ObservableObject {
         } else {
             transferStats = stats
             transferProgress = stats.overallProgress
+            syncLiveActivity(stats: stats)
         }
     }
     
@@ -411,6 +457,8 @@ final class MTPManager: ObservableObject {
             }
             if cancellationRequested || pendingWalkRecovery != nil || pendingUploadConfirmation?.count != conflicts.count {
                 resolveUploadConflicts(replace: false)
+            } else {
+                syncLiveActivity()
             }
             return
         }
@@ -431,6 +479,7 @@ final class MTPManager: ObservableObject {
             silentTransferStats = nil
             if transferStats == nil { transferProgress = nil }
             if !isTransferActive { isTransferActive = true }
+            syncLiveActivity()
             return // Keep the request, destination access and completion until the user decides.
         }
         switch operation {
@@ -575,6 +624,7 @@ final class MTPManager: ObservableObject {
                     let stats = transfer.commit(current, previous: transferStats)
                     transferStats = stats
                     transferProgress = stats.overallProgress
+                    syncLiveActivity(stats: stats)
                     // The batch checks its queue after delivering this request's
                     // completions. A gap alone must not split the overlay.
                     requestIDs.removeValue(forKey: .operation)
@@ -597,6 +647,7 @@ final class MTPManager: ObservableObject {
             transferProgress = nil
             transferStats = nil
             silentTransferStats = nil
+            syncLiveActivity()
             finishTransferCompletion(errorString: errorString, completed: completed,
                                      conflict: isPromise && result?.fileConflict == true && result?.sessionInvalidated != true,
                                      partial: partial)
@@ -679,6 +730,7 @@ final class MTPManager: ObservableObject {
             isLoading = false
             cachedDeviceInfo = nil
             operation = .none
+            syncLiveActivity()
             if reconnectAfterDispose {
                 reconnectAfterDispose = false
                 connectDevice()
@@ -932,6 +984,7 @@ final class MTPManager: ObservableObject {
         isPreparingDownload = !preview
         downloadRequestJSON = jsonString
         downloadRetryConfirmed = false
+        syncLiveActivity()
         sendDownload(jsonString)
     }
 
@@ -966,6 +1019,7 @@ final class MTPManager: ObservableObject {
         operation = .uploading
         isTransferActive = true
         transferProgress = 0
+        syncLiveActivity()
         sendUpload(jsonString)
         return true
     }
@@ -986,6 +1040,7 @@ final class MTPManager: ObservableObject {
            destination.utf8.elementsEqual(currentPath.utf8), let storage = selectedStorage,
            input["storageId"] as? Int == Int(uint32FromStorageId(storage.id)),
            let json = requestJSON(input) {
+            syncLiveActivity()
             sendUpload(json)
             return
         }
@@ -993,6 +1048,7 @@ final class MTPManager: ObservableObject {
         isTransferActive = false
         transferProgress = nil
         transferStats = nil
+        syncLiveActivity()
         finishTransferCompletion(errorString: nil)
     }
 
@@ -1127,6 +1183,7 @@ final class MTPManager: ObservableObject {
                 scannedFiles = 0
                 downloadRetryConfirmed = true
                 if operation == .silentDownloading { isTransferActive = false }
+                syncLiveActivity()
                 sendDownload(jsonString)
                 return
             }
@@ -1204,6 +1261,7 @@ final class MTPManager: ObservableObject {
         transferProgress = nil
         transferStats = nil
         silentTransferStats = nil
+        syncLiveActivity()
         finishTransferCompletion(errorString: summary == nil ? String(localized: "Download cancelled before transferring files.") : String(localized: "Transfer cancelled"))
         recoverWalkIfIdle()
     }
@@ -1321,6 +1379,7 @@ final class MTPManager: ObservableObject {
         silentTransferStats = nil
         cachedDeviceInfo = nil
         operation = .none
+        syncLiveActivity()
         finishTransferCompletion(errorString: "Device disconnected.")
         errorMessage = nil
         sessionID = UUID().uuidString
@@ -1360,6 +1419,7 @@ final class MTPManager: ObservableObject {
         silentTransferStats = nil
         cachedDeviceInfo = nil
         operation = .none
+        syncLiveActivity()
         finishTransferCompletion(errorString: "Device USB state changed.")
         errorMessage = nil
         sessionID = UUID().uuidString

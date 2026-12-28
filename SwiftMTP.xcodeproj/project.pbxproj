@@ -29,6 +29,9 @@
 		C7516A7A2F800928006B1603 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7516A782F800928006B1603 /* SidebarView.swift */; };
 		C7516A7B2F800928006B1603 /* ToolbarViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7516A792F800928006B1603 /* ToolbarViews.swift */; };
 		C75229252FACFB330044B6AB /* AIManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = C75229242FACFB330044B6AB /* AIManager.swift */; };
+		C756604C30A410E400291E5F /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C756604B30A410E400291E5F /* WidgetKit.framework */; };
+		C756604E30A410E400291E5F /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C756604D30A410E400291E5F /* SwiftUI.framework */; };
+		C756605930A410E500291E5F /* TransferLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C756604930A410E400291E5F /* TransferLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		C7887B902FD52A96005B5BDD /* gomtp.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = C7887B8F2FD52A96005B5BDD /* gomtp.dylib */; };
 		C7887B922FD52B81005B5BDD /* GomtpShim.c in Sources */ = {isa = PBXBuildFile; fileRef = C7887B912FD52B81005B5BDD /* GomtpShim.c */; };
 		C7887B932FD52B93005B5BDD /* gomtp.dylib in CopyFiles */ = {isa = PBXBuildFile; fileRef = C7887B8F2FD52A96005B5BDD /* gomtp.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
@@ -48,6 +51,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		C756605730A410E500291E5F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1A2B3C4D5E6F7A8000000800 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C756604830A410E400291E5F;
+			remoteInfo = TransferLiveActivityExtension;
+		};
 		C7890A123056F29A00776FD3 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 1A2B3C4D5E6F7A8000000800 /* Project object */;
@@ -82,6 +92,7 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
+				C756605930A410E500291E5F /* TransferLiveActivityExtension.appex in Embed Foundation Extensions */,
 				C7890A143056F29A00776FD3 /* SendToSwiftMTPExtension.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
@@ -124,6 +135,9 @@
 		C7516A782F800928006B1603 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SidebarView.swift; path = SwiftMTP/Views/SidebarView.swift; sourceTree = "<group>"; };
 		C7516A792F800928006B1603 /* ToolbarViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ToolbarViews.swift; path = SwiftMTP/Views/ToolbarViews.swift; sourceTree = "<group>"; };
 		C75229242FACFB330044B6AB /* AIManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AIManager.swift; path = SwiftMTP/Services/AIManager.swift; sourceTree = "<group>"; };
+		C756604930A410E400291E5F /* TransferLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = TransferLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C756604B30A410E400291E5F /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
+		C756604D30A410E400291E5F /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		C7887B8F2FD52A96005B5BDD /* gomtp.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = gomtp.dylib; path = lib/gomtp.dylib; sourceTree = "<group>"; };
 		C7887B912FD52B81005B5BDD /* GomtpShim.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = GomtpShim.c; path = GomtpShim/GomtpShim.c; sourceTree = "<group>"; };
 		C7890A023056EE3B00776FD3 /* ShareDestinationPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ShareDestinationPickerView.swift; path = SwiftMTP/Views/ShareDestinationPickerView.swift; sourceTree = "<group>"; };
@@ -141,6 +155,24 @@
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		C756605D30A410E500291E5F /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+				TransferLiveActivityController.swift,
+				TransferLiveActivityMock.swift,
+			);
+			target = C756604830A410E400291E5F /* TransferLiveActivityExtension */;
+		};
+		C756606630A410E500291E5F /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				TransferActivityAttributes.swift,
+				TransferLiveActivityController.swift,
+				TransferLiveActivityMock.swift,
+			);
+			target = 1A2B3C4D5E6F7A8000000500 /* SwiftMTP */;
+		};
 		C7890A183056F29A00776FD3 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
@@ -159,6 +191,7 @@
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		C717C1DB2FDEDFBE00E667E9 /* swiftmtp-cli */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (C7E51F312FEEBE4600752533 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = "swiftmtp-cli"; sourceTree = "<group>"; };
+		C756604F30A410E400291E5F /* TransferLiveActivity */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (C756606630A410E500291E5F /* PBXFileSystemSynchronizedBuildFileExceptionSet */, C756605D30A410E500291E5F /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = TransferLiveActivity; sourceTree = "<group>"; };
 		C7890A093056F29A00776FD3 /* SendToSwiftMTPExtension */ = {isa = PBXFileSystemSynchronizedRootGroup; exceptions = (C7890A183056F29A00776FD3 /* PBXFileSystemSynchronizedBuildFileExceptionSet */, ); explicitFileTypes = {}; explicitFolders = (); path = SendToSwiftMTPExtension; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
@@ -176,6 +209,15 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C756604630A410E400291E5F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C756604E30A410E400291E5F /* SwiftUI.framework in Frameworks */,
+				C756604C30A410E400291E5F /* WidgetKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -201,10 +243,13 @@
 				1A2B3C4D5E6F7A8000000132 /* ServicesMenu.xcstrings */,
 				C717C1DB2FDEDFBE00E667E9 /* swiftmtp-cli */,
 				C7890A093056F29A00776FD3 /* SendToSwiftMTPExtension */,
+				C756604F30A410E400291E5F /* TransferLiveActivity */,
 				C74E682D2F78CF5100F8A2FE /* Recovered References */,
 				C74E682E2F78CF5100F8A2FE /* SwiftMTP.app */,
 				C717C1DA2FDEDFBE00E667E9 /* swiftmtp-cli */,
 				C7890A083056F29A00776FD3 /* SendToSwiftMTPExtension.appex */,
+				C756604930A410E400291E5F /* TransferLiveActivityExtension.appex */,
+				C756604A30A410E400291E5F /* Frameworks */,
 			);
 			sourceTree = "<group>";
 		};
@@ -291,6 +336,15 @@
 			name = "Recovered References";
 			sourceTree = "<group>";
 		};
+		C756604A30A410E400291E5F /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				C756604B30A410E400291E5F /* WidgetKit.framework */,
+				C756604D30A410E400291E5F /* SwiftUI.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -311,6 +365,7 @@
 			dependencies = (
 				C7B582562FE91A0A00AD4869 /* PBXTargetDependency */,
 				C7890A133056F29A00776FD3 /* PBXTargetDependency */,
+				C756605830A410E500291E5F /* PBXTargetDependency */,
 			);
 			name = SwiftMTP;
 			productName = SwiftMTP;
@@ -337,6 +392,28 @@
 			productName = "swiftmtp-cli";
 			productReference = C717C1DA2FDEDFBE00E667E9 /* swiftmtp-cli */;
 			productType = "com.apple.product-type.tool";
+		};
+		C756604830A410E400291E5F /* TransferLiveActivityExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C756605C30A410E500291E5F /* Build configuration list for PBXNativeTarget "TransferLiveActivityExtension" */;
+			buildPhases = (
+				C756604530A410E400291E5F /* Sources */,
+				C756604630A410E400291E5F /* Frameworks */,
+				C756604730A410E400291E5F /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C756604F30A410E400291E5F /* TransferLiveActivity */,
+			);
+			name = TransferLiveActivityExtension;
+			packageProductDependencies = (
+			);
+			productName = TransferLiveActivityExtension;
+			productReference = C756604930A410E400291E5F /* TransferLiveActivityExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		C7890A073056F29A00776FD3 /* SendToSwiftMTPExtension */ = {
 			isa = PBXNativeTarget;
@@ -367,11 +444,14 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastSwiftUpdateCheck = 2630;
+				LastSwiftUpdateCheck = 2730;
 				LastUpgradeCheck = 2610;
 				TargetAttributes = {
 					C717C1D92FDEDFBE00E667E9 = {
 						CreatedOnToolsVersion = 26.3;
+					};
+					C756604830A410E400291E5F = {
+						CreatedOnToolsVersion = 27.3;
 					};
 					C7890A073056F29A00776FD3 = {
 						CreatedOnToolsVersion = 26.3;
@@ -399,11 +479,19 @@
 				C717C1D92FDEDFBE00E667E9 /* swiftmtp-cli */,
 				1A2B3C4D5E6F7A8000000500 /* SwiftMTP */,
 				C7890A073056F29A00776FD3 /* SendToSwiftMTPExtension */,
+				C756604830A410E400291E5F /* TransferLiveActivityExtension */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		C756604730A410E400291E5F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		C7890A063056F29A00776FD3 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -486,6 +574,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C756604530A410E400291E5F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		C7890A043056F29A00776FD3 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -496,6 +591,11 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		C756605830A410E500291E5F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C756604830A410E400291E5F /* TransferLiveActivityExtension */;
+			targetProxy = C756605730A410E500291E5F /* PBXContainerItemProxy */;
+		};
 		C7890A133056F29A00776FD3 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = C7890A073056F29A00776FD3 /* SendToSwiftMTPExtension */;
@@ -552,7 +652,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = me.neighborz.swiftmtp;
 				PRODUCT_MODULE_NAME = SwiftMTP;
 				PRODUCT_NAME = SwiftMTP;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(CONFIGURATION:upper)";
 				SWIFT_OBJC_BRIDGING_HEADER = "SwiftMTP-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
@@ -601,6 +701,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = me.neighborz.swiftmtp;
 				PRODUCT_MODULE_NAME = SwiftMTP;
 				PRODUCT_NAME = SwiftMTP;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) $(CONFIGURATION:upper)";
 				SWIFT_OBJC_BRIDGING_HEADER = "SwiftMTP-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 			};
@@ -802,6 +903,142 @@
 			};
 			name = Release;
 		};
+		C756605A30A410E500291E5F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 25;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TransferLiveActivity/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TransferLiveActivity;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.3;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.3;
+				MARKETING_VERSION = 1.4.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = me.neighborz.swiftmtp.TransferLiveActivity;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				XROS_DEPLOYMENT_TARGET = 27.3;
+			};
+			name = Debug;
+		};
+		C756605B30A410E500291E5F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 25;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = TransferLiveActivity/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = TransferLiveActivity;
+				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.3;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@executable_path/../../../../Frameworks",
+				);
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MACOSX_DEPLOYMENT_TARGET = 27.3;
+				MARKETING_VERSION = 1.4.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = me.neighborz.swiftmtp.TransferLiveActivity;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				XROS_DEPLOYMENT_TARGET = 27.3;
+			};
+			name = Release;
+		};
 		C7890A163056F29A00776FD3 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -944,6 +1181,15 @@
 			buildConfigurations = (
 				C717C1DE2FDEDFBE00E667E9 /* Debug */,
 				C717C1DF2FDEDFBE00E667E9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C756605C30A410E500291E5F /* Build configuration list for PBXNativeTarget "TransferLiveActivityExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C756605A30A410E500291E5F /* Debug */,
+				C756605B30A410E500291E5F /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

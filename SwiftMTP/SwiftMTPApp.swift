@@ -41,6 +41,8 @@ final class QuickActionState: ObservableObject {
 }
 
 class AppDelegate: NSObject, NSApplicationDelegate {
+    private var terminationTimeout: Timer?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
@@ -48,12 +50,58 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
+        if #available(macOS 27.3, *) {
+            TransferLiveActivityController.shared.removeOrphanedActivities()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if #available(macOS 27.3, *) {
+            TransferLiveActivityController.shared.retryStartIfNeeded()
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard #available(macOS 27.3, *) else { return .terminateNow }
+        guard terminationTimeout == nil else { return .terminateLater }
+        let tasks = TransferLiveActivityController.shared.prepareForTermination()
+        guard !tasks.isEmpty else { return .terminateNow }
+
+        // AppKit waits in modal panel mode. A stalled ActivityKit service must not block Quit.
+        let timeout = Timer(timeInterval: 2, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finishTermination() }
+        }
+        terminationTimeout = timeout
+        RunLoop.main.add(timeout, forMode: .modalPanel)
+        RunLoop.main.add(timeout, forMode: .common)
+        Task { @MainActor [weak self] in
+            for task in tasks { await task.value }
+            self?.finishTermination()
+        }
+        return .terminateLater
+    }
+
+    @MainActor private func finishTermination() {
+        guard let timeout = terminationTimeout else { return }
+        terminationTimeout = nil
+        timeout.invalidate()
+        NSApp.reply(toApplicationShouldTerminate: true)
     }
 
     /// Launch Services delivers these URLs with the user's file access grant.
     /// Do not convert them to paths and reconstruct URLs before using them.
     func application(_ application: NSApplication, open urls: [URL]) {
-        receiveSharedFiles(urls)
+        var remainingURLs: [URL] = []
+        for url in urls {
+            if #available(macOS 27.3, *),
+               MainActor.assumeIsolated({ TransferActivityCancellation.handleURL(url) }) {
+                continue
+            }
+            remainingURLs.append(url)
+        }
+        if !remainingURLs.isEmpty {
+            receiveSharedFiles(remainingURLs)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
