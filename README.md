@@ -28,14 +28,21 @@ Inspired by [OpenMTP](https://github.com/ganeshrvel/openmtp/), SwiftMTP uses the
 
 ## News
 
-<details open>
+<details>
 
 <summary>
   
 ### Upcoming
 </summary>
 
-#### Live Activity
+</details>
+
+<details open>
+
+<summary>
+  
+### Live Activity
+</summary>
 
 Introducing Live Activity. On **macOS 27.3** or later, you can check the transfer progress on the menu bar in real-time. On the new **MacBook Pro with PROLED XDR Display** model, this activity will be presented in the form of Dynamic Island.
 
