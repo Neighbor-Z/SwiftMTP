@@ -3009,6 +3009,48 @@
         }
       }
     },
+    "Confirm before importing" : {
+      "comment" : "Setting to show confirmation dialog before drag-and-drop import",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confirm before importing"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Confirmar antes de importar"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "インポート前に確認"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подтверждать импорт"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "导入前确认"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "導入前確認"
+          }
+        }
+      }
+    },
     "Confirm import?" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -5018,6 +5060,48 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "下載"
+          }
+        }
+      }
+    },
+    "Drag & Drop" : {
+      "comment" : "Label for drag-and-drop import setting",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drag & Drop"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Arrastrar y soltar"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ドラッグ＆ドロップ"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Перетаскивание"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖拽导入"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "拖曳導入"
           }
         }
       }
@@ -11634,6 +11718,48 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "網站"
+          }
+        }
+      }
+    },
+    "When enabled, a confirmation dialog is shown before importing dropped or pasted files. Disable to start importing immediately." : {
+      "comment" : "Tooltip for drag-and-drop import confirmation setting",
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "When enabled, a confirmation dialog is shown before importing dropped or pasted files. Disable to start importing immediately."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cuando está habilitado, se muestra un diálogo de confirmación antes de importar archivos arrastrados o pegados. Desactívalo para iniciar la importación de inmediato."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有効にすると、ドロップまたはペーストしたファイルをインポートする前に確認ダイアログが表示されます。無効にすると、すぐにインポートを開始します。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "При включении перед импортом перетащенных или вставленных файлов отображается диалог подтверждения. Отключите, чтобы начинать импорт сразу."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "开启后，拖拽或粘贴文件导入前将显示确认页面；关闭后将直接开始导入。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "開啟後，拖曳或貼上檔案導入前將顯示確認頁面；關閉後將直接開始導入。"
           }
         }
       }

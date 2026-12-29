@@ -253,6 +253,13 @@ final class FileViewAlertState: ObservableObject {
             return
         }
         guard manager.canModifyDirectory else { showError = true; return }
+        let confirmDragImport = UserDefaults.standard.object(forKey: "confirmDragImport") as? Bool ?? true
+        if !confirmDragImport {
+            if !manager.upload(sourceURLs: droppedURLs) {
+                showError = true
+            }
+            return
+        }
         urls = droppedURLs
         showImportSheet(using: manager)
     }
